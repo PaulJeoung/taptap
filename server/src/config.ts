@@ -18,7 +18,15 @@ export function handlerFromEnv(opts: { requireDb: boolean }) {
     return async () => new Response(JSON.stringify({ error: msg }), { status: 500, headers: { 'Content-Type': 'application/json' } })
   }
   if (env.SESSION_SECRET!.length < 32) console.warn('SESSION_SECRET 은 32자 이상 무작위 문자열을 권장합니다.')
-  const repo = env.DATABASE_URL ? new PgRepo(env.DATABASE_URL) : new FileRepo(path.resolve(env.DATA_DIR ?? 'data'))
+  let repo
+  try {
+    repo = env.DATABASE_URL ? new PgRepo(env.DATABASE_URL) : new FileRepo(path.resolve(env.DATA_DIR ?? 'data'))
+  } catch {
+    // 접속 주소 형식 오류 시 함수가 죽지 않도록 (값은 로그에 남기지 않음)
+    const msg = 'DATABASE_URL 형식이 올바르지 않습니다. (@ 개수, 따옴표·공백, 자리표시자 확인)'
+    console.error(msg)
+    return async () => new Response(JSON.stringify({ error: msg }), { status: 500, headers: { 'Content-Type': 'application/json' } })
+  }
   return createHandler({
     repo,
     entraPass: env.ENTRA_PASS!,

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import AdminGate from '@/components/AdminGate.vue'
 import { ref } from 'vue'
-import Button from 'primevue/button'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Tag from 'primevue/tag'
 import Message from 'primevue/message'
+import ProgressBar from 'primevue/progressbar'
 import { useToast } from 'primevue/usetoast'
 import type { ImportReport } from '@core/types'
 import type { ImportResult } from '@/api'
@@ -16,6 +16,7 @@ const data = useData()
 const toast = useToast()
 const over = ref(false)
 const busy = ref(false)
+const progress = ref<{ done: number; total: number; name: string } | null>(null)
 const results = ref<ImportResult[]>([])
 const input = ref<HTMLInputElement | null>(null)
 
@@ -29,13 +30,15 @@ async function upload(list: FileList | File[] | null | undefined) {
   }
   busy.value = true
   try {
-    results.value = await data.importFiles(files)
+    results.value = await data.importFiles(files, (done, total, name) => (progress.value = { done, total, name }))
     const added = results.value.filter(isReport).reduce((s, r) => s + r.added, 0)
-    toast.add({ severity: 'success', summary: '가져오기 완료', detail: `새 거래 ${added}건`, life: 2500 })
+    const failed = results.value.length - results.value.filter(isReport).length
+    toast.add({ severity: failed ? 'warn' : 'success', summary: failed ? `가져오기 완료 (실패 ${failed}건)` : '가져오기 완료', detail: `새 거래 ${added}건`, life: 3500 })
   } catch (e) {
     toast.add({ severity: 'error', summary: '가져오기 실패', detail: (e as Error).message, life: 5000 })
   } finally {
     busy.value = false
+    progress.value = null
     if (input.value) input.value.value = ''
   }
 }
@@ -85,7 +88,10 @@ const EXPORTS = [
       <i class="pi pi-file-excel" style="font-size: 32px; color: #1d8f4e" />
       <div style="font-weight: 600">엑셀 파일을 끌어다 놓거나 클릭해서 선택</div>
       <div class="muted small">.xlsx · 여러 개 동시 가능 · 최대 6MB</div>
-      <Button v-if="busy" label="처리 중…" loading text />
+      <div v-if="busy && progress" class="small" style="width: 100%; max-width: 360px">
+        <ProgressBar :value="Math.round((progress.done / Math.max(1, progress.total)) * 100)" style="height: 8px" :show-value="false" />
+        <div class="muted" style="margin-top: 6px">{{ progress.done + 1 > progress.total ? '마무리 중…' : `${progress.done + 1} / ${progress.total} 처리 중 · ${progress.name}` }}</div>
+      </div>
       <input ref="input" type="file" accept=".xlsx,.xls" multiple hidden @change="upload(($event.target as HTMLInputElement).files)" />
     </div>
 

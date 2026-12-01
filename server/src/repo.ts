@@ -14,10 +14,25 @@ export interface Commit {
 
 export type AttemptKind = 'entry' | 'manage'
 
+/** 가져오기 1건에 필요한 최소 데이터 */
+export interface ImportContext {
+  store: Store // transactions 는 이번 파일의 tx_key 에 해당하는 기존 거래만
+  duplicateFile: boolean
+}
+
+export interface ImportCommit {
+  report: ImportReport
+  upserts: Transaction[]
+  raw?: { hash: string; fileName: string; content: Uint8Array }
+}
+
 export interface Repo {
   load(): Promise<Store>
   commit(c: Commit): Promise<void>
-  saveRawFile(hash: string, fileName: string, content: Uint8Array): Promise<void>
+  /** 가져오기용 조회 (DB 왕복 1회) */
+  loadForImport(txKeys: string[], fileHash: string): Promise<ImportContext>
+  /** 가져오기 저장: 이력·거래·원본을 한 번에 (DB 왕복 1회, 원자적) */
+  commitImport(c: ImportCommit): Promise<void>
   failures(kind: AttemptKind, ip: string, sinceIso: string): Promise<{ ip: number; total: number }>
   recordAttempt(kind: AttemptKind, ip: string, ok: boolean): Promise<void>
 }
@@ -102,10 +117,22 @@ export class FileRepo implements Repo {
     return run
   }
 
-  async saveRawFile(hash: string, _fileName: string, content: Uint8Array): Promise<void> {
-    const dir = this.p('raw')
-    await fs.mkdir(dir, { recursive: true })
-    await fs.writeFile(path.join(dir, `${hash}.xlsx`), content)
+  async loadForImport(txKeys: string[], fileHash: string): Promise<ImportContext> {
+    const s = await this.load()
+    const keys = new Set(txKeys)
+    return {
+      store: { ...s, transactions: s.transactions.filter((t) => keys.has(t.tx_key)), imports: [] },
+      duplicateFile: s.imports.some((i) => i.file_hash === fileHash),
+    }
+  }
+
+  async commitImport(c: ImportCommit): Promise<void> {
+    await this.commit({ upsertTransactions: c.upserts, importReport: c.report })
+    if (c.raw) {
+      const dir = this.p('raw')
+      await fs.mkdir(dir, { recursive: true })
+      await fs.writeFile(path.join(dir, `${c.raw.hash}.xlsx`), c.raw.content)
+    }
   }
 
   async failures(kind: AttemptKind, ip: string, sinceIso: string) {

@@ -51,3 +51,25 @@ describe('가져오기', () => {
     expect(uncategorized?.count).toBe(3)
   })
 })
+
+describe('가져오기 2단계 분리 (DB 조회 최소화)', () => {
+  it('[IM-07] 이번 파일 키에 해당하는 기존 거래만 줘도 전체를 준 것과 결과가 같다', async () => {
+    const { prepareImport, applyImport } = await import('../src/importer')
+    const base = importSheets(workbook([row('2026.10.01', '10:00:00', 'X', 9, '9'), row('2026.11.01', '10:00:00', 'A', 1000, '1', ' ')]), emptyStore(), meta())
+    const prep = prepareImport(workbook([row('2026.11.01', '10:00:00', 'A', 1000, '1', '20261213'), row('2026.11.02', '10:00:00', 'B', 500, '2')]))
+    const keys = new Set(prep.parsed.map((t) => t.tx_key))
+    const m = { importId: 'i', fileName: 'f', fileHash: 'h', now: 'NOW', newId: () => 'new' }
+    const full = applyImport(prep, base.store, m)
+    const partial = applyImport(prep, { ...base.store, transactions: base.store.transactions.filter((t) => keys.has(t.tx_key)), imports: [] }, { ...m, duplicateFile: false })
+    expect(partial.report).toEqual(full.report)
+    const changed = (s: typeof full.store) => s.transactions.filter((t) => t.updated_at === 'NOW')
+    expect(changed(partial.store)).toEqual(changed(full.store))
+    expect(changed(full.store)).toHaveLength(2) // 신규 1 + 결제일 갱신 1
+  })
+
+  it('[IM-08] duplicateFile 을 직접 넘기면 이력 없이도 같은 파일 표시', async () => {
+    const { prepareImport, applyImport } = await import('../src/importer')
+    const prep = prepareImport(workbook([row('2026.11.01', '10:00:00', 'A', 1, '1')]))
+    expect(applyImport(prep, emptyStore(), { ...meta(), duplicateFile: true }).report.duplicate_file).toBe(true)
+  })
+})

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Category, MerchantRule, Store, Transaction } from '../../core/src/types'
 import { readWorkbook } from '../../core/src/xlsx'
-import { importSheets, NoTransactionSheetError, reapplyRules } from '../../core/src/importer'
+import { applyImport, NoTransactionSheetError, prepareImport, reapplyRules, type PreparedImport } from '../../core/src/importer'
+import { isDbTimeout, isDbUnreachable } from './pgRepo'
 import { categorize, matchKey, normalizeMerchant, sortRules, UNCATEGORIZED } from '../../core/src/categorize'
 import { transactionsToCsv } from '../../core/src/csv'
 import { COOKIE, cookieHeader, LOCK, parseCookies, safeEqual, signToken, TTL_SEC, verifyToken, type Role, type TurnstileVerifier } from './auth'
@@ -27,6 +28,39 @@ class HttpError extends Error {
 }
 
 const MAX_UPLOAD = 6 * 1024 * 1024 // Netlify 함수 요청 한도
+
+/** Netlify 함수 제한(10초)보다 먼저 끊어서 502/504 대신 안내 메시지를 돌려주기 위한 시간 */
+export const DB_DEADLINE_MS = 8000
+
+class DeadlineError extends Error {
+  constructor() {
+    super('deadline')
+  }
+}
+
+export function withDeadline<T>(p: Promise<T>, ms = DB_DEADLINE_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new DeadlineError()), ms)
+    }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+const isSlow = (e: unknown) => e instanceof DeadlineError || isDbTimeout(e)
+
+/** 요청 1건의 DB 호출 전체가 마감 시간 안에 끝나도록 감싼 저장소 */
+function deadlineRepo(repo: Repo, budgetMs = DB_DEADLINE_MS): Repo {
+  const end = Date.now() + budgetMs
+  return new Proxy(repo, {
+    get(target, key) {
+      const v = (target as unknown as Record<PropertyKey, unknown>)[key]
+      if (typeof v !== 'function') return v
+      return (...args: unknown[]) => withDeadline((v as (...a: unknown[]) => Promise<unknown>).apply(target, args), Math.max(1, end - Date.now()))
+    },
+  })
+}
 
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -97,7 +131,6 @@ function validateRules(body: unknown, categoryIds: Set<string>): MerchantRule[] 
 const changedSince = (s: Store, now: string) => s.transactions.filter((t) => t.updated_at === now)
 
 export function createHandler(deps: Deps) {
-  const { repo } = deps
   const nowDate = () => deps.now?.() ?? new Date()
   const nowSec = () => Math.floor(nowDate().getTime() / 1000)
 
@@ -124,7 +157,7 @@ export function createHandler(deps: Deps) {
     if (new URL(origin).host !== host) throw new HttpError(403, '허용되지 않은 요청입니다.')
   }
 
-  async function checkPass(kind: AttemptKind, ip: string, given: unknown, expected: string) {
+  async function checkPass(repo: Repo, kind: AttemptKind, ip: string, given: unknown, expected: string) {
     const since = new Date(nowDate().getTime() - LOCK.windowMin * 60_000).toISOString()
     const f = await repo.failures(kind, ip, since)
     if (f.ip >= LOCK.perIp || f.total >= LOCK.global)
@@ -146,7 +179,7 @@ export function createHandler(deps: Deps) {
     }
   }
 
-  async function route(req: Request): Promise<Response> {
+  async function route(req: Request, repo: Repo): Promise<Response> {
     const url = new URL(req.url)
     const p = url.pathname.replace(/^\/\.netlify\/functions\/api/, '/api').replace(/\/+$/, '')
     const m = req.method
@@ -160,14 +193,14 @@ export function createHandler(deps: Deps) {
       const ip = clientIp(req)
       if (!(await deps.verifyTurnstile(String(b.turnstileToken ?? ''), ip)))
         throw new HttpError(400, '봇 확인에 실패했습니다. 새로고침 후 다시 시도하세요.')
-      await checkPass('entry', ip, b.pass, deps.entraPass)
+      await checkPass(repo, 'entry', ip, b.pass, deps.entraPass)
       return json({ ok: true }, 200, { 'Set-Cookie': cookieHeader(COOKIE.viewer, signToken('viewer', deps.sessionSecret, nowSec()), TTL_SEC.viewer, secure(req)) })
     }
 
     if (m === 'POST' && p === '/api/auth/admin') {
       require(req, 'viewer')
       const b = await body(req)
-      await checkPass('manage', clientIp(req), b.pass, deps.managePass)
+      await checkPass(repo, 'manage', clientIp(req), b.pass, deps.managePass)
       return json({ ok: true }, 200, { 'Set-Cookie': cookieHeader(COOKIE.admin, signToken('admin', deps.sessionSecret, nowSec()), TTL_SEC.admin, secure(req)) })
     }
 
@@ -281,24 +314,40 @@ export function createHandler(deps: Deps) {
         }
         const buf = new Uint8Array(await f.arrayBuffer())
         const hash = createHash('sha256').update(buf).digest('hex')
+        // 1) 엑셀 해석 (DB 사용 안 함)
+        let prep: PreparedImport
         try {
-          const sheets = readWorkbook(buf)
+          prep = prepareImport(readWorkbook(buf))
+        } catch (e) {
+          const msg = e instanceof NoTransactionSheetError ? e.message : '엑셀을 읽지 못했습니다. 삼성카드에서 받은 원본 파일인지 확인해 주세요.'
+          if (!(e instanceof NoTransactionSheetError)) console.error(e)
+          results.push({ file_name: f.name, error: msg })
+          continue
+        }
+        // 2) 필요한 데이터만 조회(왕복 1회) → 병합 → 저장(왕복 1회)
+        try {
           const now = nowDate().toISOString()
-          const store = await repo.load()
-          const r = importSheets(sheets, store, {
+          const ctx = await repo.loadForImport(prep.parsed.map((t) => t.tx_key), hash)
+          const r = applyImport(prep, ctx.store, {
             importId: `imp_${randomUUID()}`,
             fileName: f.name,
             fileHash: hash,
             now,
             newId: () => `tx_${randomUUID()}`,
+            duplicateFile: ctx.duplicateFile,
           })
-          await repo.commit({ upsertTransactions: changedSince(r.store, now), importReport: r.report })
-          if (!r.report.duplicate_file) await repo.saveRawFile(hash, f.name, buf)
+          await repo.commitImport({
+            report: r.report,
+            upserts: changedSince(r.store, now),
+            raw: r.report.duplicate_file ? undefined : { hash, fileName: f.name, content: buf },
+          })
           results.push(r.report)
         } catch (e) {
-          const msg = e instanceof NoTransactionSheetError ? e.message : '엑셀을 읽지 못했습니다. 삼성카드에서 받은 원본 파일인지 확인해 주세요.'
-          if (!(e instanceof NoTransactionSheetError)) console.error(e)
-          results.push({ file_name: f.name, error: msg })
+          console.error(e)
+          results.push({
+            file_name: f.name,
+            error: isSlow(e) ? 'DB 응답이 늦어 저장하지 못했습니다. 잠시 후 이 파일만 다시 올려 주세요.' : '저장 중 오류가 발생했습니다.',
+          })
         }
       }
       return json(results)
@@ -327,10 +376,12 @@ export function createHandler(deps: Deps) {
 
   return async function handle(req: Request): Promise<Response> {
     try {
-      return await route(req)
+      return await route(req, deadlineRepo(deps.repo))
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message }, e.status)
       console.error(e)
+      if (isSlow(e)) return json({ error: 'DB 응답이 늦습니다. 잠시 후 다시 시도해 주세요.' }, 503)
+      if (isDbUnreachable(e)) return json({ error: 'DB에 연결하지 못했습니다. 서버 설정(DATABASE_URL)을 확인해 주세요.' }, 503)
       return json({ error: '서버 오류가 발생했습니다.' }, 500)
     }
   }

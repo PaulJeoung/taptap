@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import type { Category, ImportReport, MerchantRule, Transaction } from '@core/types'
 import { isActive } from '@core/aggregate'
 import { todayLocal } from '@core/dateUtil'
-import { api, type TxPatch } from '@/api'
+import { api, type ImportResult, type TxPatch } from '@/api'
 
 export const useData = defineStore('data', () => {
   const transactions = ref<Transaction[]>([])
@@ -49,8 +49,21 @@ export const useData = defineStore('data', () => {
     error.value = null
   }
 
-  async function importFiles(files: File[]) {
-    const results = await api.importFiles(files)
+  /**
+   * 파일을 한 개씩 순서대로 업로드 (요청 1건이 서버 시간 제한 안에 끝나도록).
+   * 한 파일이 실패해도 나머지는 계속 진행.
+   */
+  async function importFiles(files: File[], onProgress?: (done: number, total: number, name: string) => void) {
+    const results: ImportResult[] = []
+    for (let i = 0; i < files.length; i++) {
+      onProgress?.(i, files.length, files[i].name)
+      try {
+        results.push(...(await api.importFiles([files[i]])))
+      } catch (e) {
+        results.push({ file_name: files[i].name, error: (e as Error).message })
+      }
+    }
+    onProgress?.(files.length, files.length, '')
     await load()
     return results
   }

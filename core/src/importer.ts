@@ -17,14 +17,22 @@ export interface ImportMeta {
   fileHash: string
   now: string
   newId: () => string
+  /** 저장소가 이력 전체를 주지 않을 때 같은 파일 여부를 직접 전달 */
+  duplicateFile?: boolean
 }
 
-/** 순수 함수: 엑셀 시트들 + 현재 저장소 → 새 저장소 + 가져오기 리포트 */
-export function importSheets(sheets: Sheet[], store: Store, meta: ImportMeta): { store: Store; report: ImportReport } {
+/** 1단계: 엑셀 시트 → 정규화된 거래 목록 (DB 조회 전에 중복키를 알기 위해 분리) */
+export interface PreparedImport {
+  parsed: ParsedTx[]
+  errors: string[]
+  read: number
+  sheetNames: string[]
+  summary: ReturnType<typeof findSummary>
+}
+
+export function prepareImport(sheets: Sheet[]): PreparedImport {
   const txSheets = findTransactionSheets(sheets)
   if (txSheets.length === 0) throw new NoTransactionSheetError(sheets.map((s) => s.name))
-
-  const summary = findSummary(sheets)
   const rows: Omit<ParsedTx, 'tx_key'>[] = []
   const errors: string[] = []
   let read = 0
@@ -34,8 +42,20 @@ export function importSheets(sheets: Sheet[], store: Store, meta: ImportMeta): {
     errors.push(...r.errors)
     read += r.read
   }
-  const parsed = assignKeys(rows)
+  return { parsed: assignKeys(rows), errors, read, sheetNames: txSheets.map((t) => t.sheet.name), summary: findSummary(sheets) }
+}
 
+/** 순수 함수: 엑셀 시트들 + 현재 저장소 → 새 저장소 + 가져오기 리포트 */
+export function importSheets(sheets: Sheet[], store: Store, meta: ImportMeta): { store: Store; report: ImportReport } {
+  return applyImport(prepareImport(sheets), store, meta)
+}
+
+/**
+ * 2단계: 정규화된 거래를 저장소에 병합.
+ * store.transactions 는 전체가 아니어도 됨 (이번 파일의 tx_key 에 해당하는 기존 거래만 있어도 결과 동일)
+ */
+export function applyImport(prep: PreparedImport, store: Store, meta: ImportMeta): { store: Store; report: ImportReport } {
+  const { parsed, errors, read, summary } = prep
   const rules = sortRules(store.rules)
   const merged = mergeTransactions(store.transactions, parsed, {
     importId: meta.importId,
@@ -54,8 +74,8 @@ export function importSheets(sheets: Sheet[], store: Store, meta: ImportMeta): {
     file_name: meta.fileName,
     file_hash: meta.fileHash,
     imported_at: meta.now,
-    duplicate_file: store.imports.some((i) => i.file_hash === meta.fileHash),
-    sheets: txSheets.map((t) => t.sheet.name),
+    duplicate_file: meta.duplicateFile ?? store.imports.some((i) => i.file_hash === meta.fileHash),
+    sheets: prep.sheetNames,
     period_from: summary?.period_from ?? dates[0] ?? null,
     period_to: summary?.period_to ?? dates[dates.length - 1] ?? null,
     rows_read: read,
