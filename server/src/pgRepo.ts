@@ -90,6 +90,15 @@ export class PgRepo implements Repo {
     })
   }
 
+  /**
+   * jsonb 파라미터는 반드시 sql.json 으로 전달.
+   * 문자열(JSON.stringify)로 넘기면 postgres.js 가 jsonb 타입에 맞춰 한 번 더 JSON 으로 감싸
+   * 배열이 문자열 하나로 바뀜 → "cannot call jsonb_to_recordset on a non-array"
+   */
+  private json(v: unknown) {
+    return this.sql.json(v as postgres.JSONValue)
+  }
+
   async load(): Promise<Store> {
     const [{ s }] = await this.sql.unsafe(`
       select json_build_object(
@@ -110,7 +119,7 @@ export class PgRepo implements Repo {
         'rules',        coalesce((select json_agg(r) from (select id, pattern, match, category_id, priority, source from taptap.merchant_rules) r), '[]'::json),
         'dup',          exists (select 1 from taptap.imports where file_hash = $2::text)
       ) as s`,
-      [JSON.stringify(txKeys), fileHash],
+      [this.json(txKeys), fileHash],
     )
     return { store: toStore(s), duplicateFile: s.dup === true }
   }
@@ -135,10 +144,10 @@ export class PgRepo implements Repo {
           returning 1)
       select (select count(*) from tx)::int as n`,
       [
-        JSON.stringify(DEFAULT_CATEGORIES),
-        JSON.stringify(defaultRules()),
-        JSON.stringify(c.report),
-        JSON.stringify(c.upserts),
+        this.json(DEFAULT_CATEGORIES),
+        this.json(defaultRules()),
+        this.json(c.report),
+        this.json(c.upserts),
         c.raw?.hash ?? null,
         c.raw?.fileName ?? null,
         c.raw ? Buffer.from(c.raw.content) : null,
@@ -150,7 +159,7 @@ export class PgRepo implements Repo {
     await this.sql.begin(async (tx) => {
       // 업종 → 규칙 → 거래 순서 (외래키)
       if (c.categories) {
-        const json = JSON.stringify(c.categories)
+        const json = this.json(c.categories)
         await tx.unsafe(
           `insert into taptap.categories (id, name, color, icon, budget, sort)
            select * from jsonb_to_recordset($1::jsonb) as x(${CAT_RECORD})
@@ -159,7 +168,7 @@ export class PgRepo implements Repo {
         )
         await tx.unsafe(`delete from taptap.categories where id not in (select x.id from jsonb_to_recordset($1::jsonb) as x(id text))`, [json])
       } else {
-        await tx.unsafe(`with ${SEED_CTES('$1', '$2')} select 1`, [JSON.stringify(DEFAULT_CATEGORIES), JSON.stringify(defaultRules())])
+        await tx.unsafe(`with ${SEED_CTES('$1', '$2')} select 1`, [this.json(DEFAULT_CATEGORIES), this.json(defaultRules())])
       }
       if (c.rules) {
         await tx`delete from taptap.merchant_rules`
@@ -167,7 +176,7 @@ export class PgRepo implements Repo {
           await tx.unsafe(
             `insert into taptap.merchant_rules (id, pattern, match, category_id, priority, source)
              select * from jsonb_to_recordset($1::jsonb) as x(${RULE_RECORD})`,
-            [JSON.stringify(c.rules)],
+            [this.json(c.rules)],
           )
       }
       if (c.importReport) {
@@ -175,7 +184,7 @@ export class PgRepo implements Repo {
           `insert into taptap.imports (${IMPORT_COLS}, report)
            select x.*, $1::jsonb from jsonb_to_record($1::jsonb) as x(${IMPORT_RECORD})
            on conflict (id) do nothing`,
-          [JSON.stringify(c.importReport)],
+          [this.json(c.importReport)],
         )
       }
       if (c.upsertTransactions?.length) {
@@ -183,7 +192,7 @@ export class PgRepo implements Repo {
           `insert into taptap.transactions (${TX_COLS})
            select ${TX_COLS} from jsonb_to_recordset($1::jsonb) as x(${TX_RECORD})
            on conflict (tx_key) do update set ${TX_UPDATE}`,
-          [JSON.stringify(c.upsertTransactions)],
+          [this.json(c.upsertTransactions)],
         )
       }
     })
