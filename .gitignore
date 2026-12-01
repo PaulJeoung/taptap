@@ -1,0 +1,16 @@
+node_modules/
+dist/
+web/dist/
+*.tsbuildinfo
+
+db/
+docs/
+data/
+inbox/
+*.xlsx
+*.xls
+
+.env
+.env.*
+.DS_Store
+Thumbs.db

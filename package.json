@@ -1,0 +1,39 @@
+{
+  "name": "taptap-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "삼성 탭탭 — 가족 카드 가계부 대시보드 (삼성카드 이용내역 엑셀 → 분석)",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "tsx watch server/src/index.ts",
+    "dev:web": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "migrate:supabase": "tsx scripts/migrate-to-supabase.ts",
+    "gen:schema": "node scripts/gen-schema.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@primeuix/themes": "^1.2.5",
+    "chart.js": "^4.5.0",
+    "pinia": "^3.0.4",
+    "postgres": "^3.4.10",
+    "primeicons": "^7.0.0",
+    "primevue": "^4.5.5",
+    "tsx": "^4.20.0",
+    "vue": "^3.5.20",
+    "vue-router": "^4.6.0",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@vitejs/plugin-vue": "^6.0.1",
+    "concurrently": "^9.2.0",
+    "typescript": "~5.9.3",
+    "vite": "^7.3.0",
+    "vitest": "^4.1.12",
+    "vue-tsc": "^3.0.0"
+  }
+}
