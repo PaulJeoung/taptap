@@ -18,6 +18,8 @@ import { useData } from '@/stores/data'
 import { useSession } from '@/stores/session'
 import { useChartTheme } from '@/composables/useChartTheme'
 import KpiCard from '@/components/KpiCard.vue'
+import SettlementAnalysis from '@/components/SettlementAnalysis.vue'
+import SelectButton from 'primevue/selectbutton'
 import { manwon, num, signedPct, won } from '@/utils/format'
 
 type Draft = Omit<SettlementItem, 'id'> & { key: number }
@@ -33,6 +35,7 @@ const month = ref<string>(data.today.slice(0, 7))
 const draft = ref<Draft[]>([])
 const memo = ref('')
 const editing = ref(false)
+const tab = ref<'records' | 'analysis'>('records')
 const dirty = ref(false)
 const saving = ref(false)
 let keySeq = 1
@@ -292,15 +295,19 @@ const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(
         <Button icon="pi pi-chevron-right" text rounded aria-label="다음 달" @click="nextMonth" />
       </div>
       <div class="row">
+        <SelectButton v-model="tab" :options="[{ label: '기록', value: 'records' }, { label: '분석', value: 'analysis' }]" option-label="label" option-value="value" :allow-empty="false" size="small" />
         <Button label="텍스트 복사" icon="pi pi-copy" severity="secondary" size="small" text @click="copyText" />
-        <template v-if="canEdit">
+        <template v-if="canEdit && tab === 'records'">
           <Button v-if="!editing" label="편집" icon="pi pi-pencil" size="small" @click="editing = true" />
           <Button v-else label="저장" icon="pi pi-check" size="small" :loading="saving" :disabled="!dirty" @click="save" />
         </template>
-        <span v-else class="muted small"><i class="pi pi-lock" /> 입력은 관리 모드에서</span>
+        <span v-else-if="!canEdit" class="muted small"><i class="pi pi-lock" /> 입력은 관리 모드에서</span>
       </div>
     </div>
 
+    <SettlementAnalysis v-if="tab === 'analysis'" :list="list" :month="month" />
+
+    <template v-else>
     <div v-if="canEdit && editing" class="card tools">
       <Button label="카톡 정산 붙여넣기" icon="pi pi-clipboard" size="small" @click="pasteOpen = true" />
       <Button label="지난달 구성 복사" icon="pi pi-clone" size="small" severity="secondary" @click="copyPrev" />
@@ -386,6 +393,8 @@ const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(
       <div class="card-title"><h2>월별 수입·지출</h2><span v-if="prevMonthLabel" class="muted small">비교 기준: {{ prevMonthLabel }}</span></div>
       <div class="chart-box" style="height: 240px"><Chart type="bar" :data="trend" :options="chartOpts" style="height: 100%" /></div>
     </div>
+
+    </template>
 
     <Dialog v-model:visible="pasteOpen" modal header="카톡 정산 붙여넣기" :style="{ width: '560px', maxWidth: '96vw' }">
       <div class="grid">

@@ -102,7 +102,10 @@ describe('입장 (봇 확인 + 입장 번호)', () => {
   it('[AU-04] 위조·변조된 쿠키는 무시', async () => {
     const t = setup()
     await t.login()
-    const forged = t.cookies().tt_session.replace(/.$/, (ch) => (ch === 'A' ? 'B' : 'A'))
+    // 서명 중간 글자를 바꿈 (마지막 글자는 base64 패딩 비트라 바꿔도 같은 값일 수 있음)
+    const tok = t.cookies().tt_session
+    const i = tok.indexOf('.') + 5
+    const forged = tok.slice(0, i) + (tok[i] === 'A' ? 'B' : 'A') + tok.slice(i + 1)
     t.clear()
     expect((await t.call('GET', '/api/state', undefined, { cookie: `tt_session=${forged}` })).status).toBe(401)
     expect((await t.call('GET', '/api/state', undefined, { cookie: 'tt_session=eyJyIjoidmlld2VyIiwiZXhwIjo5OTk5OTk5OTk5fQ.abc' })).status).toBe(401)

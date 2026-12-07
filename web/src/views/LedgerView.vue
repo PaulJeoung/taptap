@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SelectButton from 'primevue/selectbutton'
 import Select from 'primevue/select'
@@ -11,13 +11,14 @@ import Message from 'primevue/message'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
 import type { LedgerEntry } from '@core/types'
-import { periodReport, type SpendItem } from '@core/family'
+import { periodReport, type LabeledSpend, type SpendItem } from '@core/family'
 import { addMonths } from '@core/dateUtil'
 import { api, ApiError, type LedgerData } from '@/api'
 import { useData } from '@/stores/data'
 import MemberChips from '@/components/MemberChips.vue'
 import MemberPinGate from '@/components/MemberPinGate.vue'
 import KpiCard from '@/components/KpiCard.vue'
+import LedgerAnalysis from '@/components/LedgerAnalysis.vue'
 import { dayLabel, num, pct, signedPct, won } from '@/utils/format'
 
 const data = useData()
@@ -34,10 +35,22 @@ const kind = ref<'week' | 'month'>('month')
 
 function select(id: string) {
   router.replace({ query: { ...route.query, m: id } })
+  data.loadMembers().catch(() => undefined) // 다른 기기에서 번호를 정한 경우 반영
 }
+onMounted(() => data.loadMembers().catch(() => undefined))
 
 // 비교에 지난달이 필요하므로 13개월치 조회
-const fromDate = computed(() => addMonths(`${data.today.slice(0, 7)}-01`, -13))
+const defaultFrom = () => addMonths(`${data.today.slice(0, 7)}-01`, -13)
+const fromDate = ref(defaultFrom())
+const tab = ref<'records' | 'analysis'>('records')
+
+/** 분석에서 13개월보다 이전 기간을 보면 그 시작일부터 다시 불러옴 */
+function needFrom(date: string) {
+  if (date < fromDate.value) {
+    fromDate.value = date
+    loadLedger()
+  }
+}
 
 async function loadLedger() {
   ledger.value = null
@@ -52,9 +65,22 @@ async function loadLedger() {
     loading.value = false
   }
 }
-watch(() => [member.value?.id, member.value?.unlocked], loadLedger, { immediate: true })
+watch(
+  () => [member.value?.id, member.value?.unlocked],
+  () => {
+    fromDate.value = defaultFrom()
+    loadLedger()
+  },
+  { immediate: true },
+)
 
 // 직접 입력 + 본인 지정 카드 거래
+// 분석용: 메모(직접 입력) 또는 가맹점(카드)을 이름으로
+const labeled = computed<LabeledSpend[]>(() => [
+  ...(ledger.value?.entries ?? []).map((e) => ({ date: e.date, amount: e.amount, category_id: e.category_id, label: e.memo || data.cat(e.category_id).name })),
+  ...(ledger.value?.cards ?? []).map((t) => ({ date: t.approved_date, amount: t.amount, category_id: t.category_id, label: t.merchant_norm })),
+])
+
 const spend = computed<SpendItem[]>(() => [
   ...(ledger.value?.entries ?? []).map((e) => ({ date: e.date, amount: e.amount, category_id: e.category_id })),
   ...(ledger.value?.cards ?? []).map((t) => ({ date: t.approved_date, amount: t.amount, category_id: t.category_id })),
@@ -153,9 +179,16 @@ const maxCat = computed(() => Math.max(1, ...report.value.categories.map((c) => 
 
     <template v-else>
       <div class="row">
-        <SelectButton v-model="kind" :options="[{ label: '이번 주', value: 'week' }, { label: '이번 달', value: 'month' }]" option-label="label" option-value="value" :allow-empty="false" />
+        <SelectButton v-model="tab" :options="[{ label: '기록', value: 'records' }, { label: '분석', value: 'analysis' }]" option-label="label" option-value="value" :allow-empty="false" />
         <span class="spacer" />
         <Button label="잠그기" icon="pi pi-lock" text size="small" severity="secondary" @click="lock" />
+      </div>
+
+      <LedgerAnalysis v-if="tab === 'analysis'" :items="labeled" @need-from="needFrom" />
+
+      <template v-else>
+      <div class="row">
+        <SelectButton v-model="kind" :options="[{ label: '이번 주', value: 'week' }, { label: '이번 달', value: 'month' }]" option-label="label" option-value="value" :allow-empty="false" />
       </div>
 
       <div class="kpis">
@@ -226,6 +259,7 @@ const maxCat = computed(() => Math.max(1, ...report.value.categories.map((c) => 
           </div>
         </div>
       </div>
+      </template>
     </template>
 
     <Dialog :visible="!!editing" modal header="기록 수정" :style="{ width: '380px', maxWidth: '94vw' }" @update:visible="(v) => !v && (editing = null)">

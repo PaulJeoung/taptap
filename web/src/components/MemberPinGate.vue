@@ -58,6 +58,7 @@ async function submit() {
     await data.loadMembers()
     emit('unlocked')
   } catch (e) {
+    if (e instanceof ApiError && (e.body.alreadySet || e.body.needSetup || e.body.mustChange)) await data.loadMembers()
     error.value = e instanceof ApiError ? e.message : '처리하지 못했습니다.'
   } finally {
     busy.value = false

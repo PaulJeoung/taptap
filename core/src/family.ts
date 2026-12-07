@@ -340,3 +340,182 @@ export function suggestCommon(txs: Transaction[], month: string, mapping: Record
   return [...m.entries()].map(([name, amount]) => ({ name, amount })).sort((a, b) => b.amount - a.amount)
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 분석 (개인 가계부 · 월 정산)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 분석용 지출 항목 (label: 메모 또는 카드 가맹점) */
+export interface LabeledSpend extends SpendItem {
+  label: string
+}
+
+export interface SpendSummary {
+  range: Range
+  total: number
+  count: number
+  avg: number
+  dailyAvg: number
+  forecast: number | null // 진행 중인 기간의 기간 말 예상
+  prevTotal: number
+  changeRatio: number | null
+}
+
+/**
+ * 기간 요약. 기준일이 오늘보다 앞선 기간(지난 기간)이면 기간 전체,
+ * 진행 중인 기간이면 오늘까지로 계산하고 직전 기간 같은 경과일과 비교.
+ */
+export function spendSummary(items: SpendItem[], kind: PeriodKind, ref: string, today: string): SpendSummary {
+  const full = periodRange(kind, ref)
+  const inProgress = today >= full.from && today < full.to
+  const end = inProgress ? today : full.to
+  const cur = items.filter((x) => inR(x.date, { from: full.from, to: end }))
+  const prev = items.filter((x) => inR(x.date, previousSameElapsed(kind, end)))
+  const total = sum(cur)
+  const prevTotal = sum(prev)
+  const days = Math.round((Date.parse(end) - Date.parse(full.from)) / 86_400_000) + 1
+  const length = Math.round((Date.parse(full.to) - Date.parse(full.from)) / 86_400_000) + 1
+  return {
+    range: full,
+    total,
+    count: cur.length,
+    avg: cur.length ? Math.round(total / cur.length) : 0,
+    dailyAvg: days > 0 ? Math.round(total / days) : 0,
+    forecast: inProgress && days > 0 ? Math.round((total / days) * length) : null,
+    prevTotal,
+    changeRatio: prevTotal ? (total - prevTotal) / prevTotal : null,
+  }
+}
+
+export const spendInRange = <T extends SpendItem>(items: T[], r: Range) => items.filter((x) => inR(x.date, r))
+
+export function spendByCategory(items: SpendItem[]): { category_id: string; total: number; count: number; ratio: number }[] {
+  const m = new Map<string, { total: number; count: number }>()
+  for (const x of items) {
+    const e = m.get(x.category_id) ?? { total: 0, count: 0 }
+    e.total += x.amount
+    e.count++
+    m.set(x.category_id, e)
+  }
+  const total = sum(items)
+  return [...m.entries()].map(([category_id, v]) => ({ category_id, ...v, ratio: total ? v.total / total : 0 })).sort((a, b) => b.total - a.total)
+}
+
+export function spendByDay(items: SpendItem[]): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const x of items) out[x.date] = (out[x.date] ?? 0) + x.amount
+  return out
+}
+
+export function spendByMonth(items: SpendItem[]): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const x of items) out[x.date.slice(0, 7)] = (out[x.date.slice(0, 7)] ?? 0) + x.amount
+  return out
+}
+
+/** 월=0 … 일=6 */
+export function spendByDow(items: SpendItem[]): number[] {
+  const out = Array(7).fill(0)
+  for (const x of items) out[(new Date(`${x.date}T00:00:00Z`).getUTCDay() + 6) % 7] += x.amount
+  return out
+}
+
+/** 많이 쓴 곳 (같은 이름끼리 합산) */
+export function topLabels(items: LabeledSpend[], n = 10): { label: string; total: number; count: number; category_id: string }[] {
+  const m = new Map<string, { label: string; total: number; count: number; category_id: string }>()
+  for (const x of items) {
+    const key = x.label.trim() || '(메모 없음)'
+    const e = m.get(key) ?? { label: key, total: 0, count: 0, category_id: x.category_id }
+    e.total += x.amount
+    e.count++
+    m.set(key, e)
+  }
+  return [...m.values()].sort((a, b) => b.total - a.total || b.count - a.count).slice(0, n)
+}
+
+// ── 월 정산 분석 ──
+
+export interface MonthTotals extends SettlementTotals {
+  month: string
+  savingRate: number | null // 저축 ÷ 수입
+}
+
+/** 정산 목록 → 월별 합계 (오래된 달부터) */
+export function settlementTrend(list: { month: string; items: SettlementItem[] }[]): MonthTotals[] {
+  return [...list]
+    .sort((a, b) => a.month.localeCompare(b.month))
+    .map((s) => {
+      const t = settlementTotals(s.items)
+      return { ...t, month: s.month, savingRate: t.income ? t.bySection.saving / t.income : null }
+    })
+}
+
+/** 칭찬·야유 판정 대상 (지출성 섹션. 대출 상환·저축은 늘어도 나쁜 게 아니라 제외) */
+export const JUDGED_SECTIONS: SettlementSection[] = ['common', 'member', 'other']
+
+export interface ItemChange {
+  section: SettlementSection
+  section_label: string
+  name: string
+  current: number
+  previous: number | null // 지난달에 없던 항목이면 null
+  diff: number
+  ratio: number | null
+  verdict: 'praise' | 'boo' | null
+}
+
+/** 이번 달 vs 지난달 항목별 증감 (섹션 이름 + 항목 이름 기준) */
+export function settlementItemChanges(cur: SettlementItem[], prev: SettlementItem[] | null): ItemChange[] {
+  const key = (i: SettlementItem) => `${i.section}|${i.section_label}|${i.name}`
+  const prevMap = new Map<string, number>()
+  for (const i of prev ?? []) prevMap.set(key(i), (prevMap.get(key(i)) ?? 0) + i.amount)
+  const curMap = new Map<string, { item: SettlementItem; amount: number }>()
+  for (const i of cur) {
+    const e = curMap.get(key(i)) ?? { item: i, amount: 0 }
+    e.amount += i.amount
+    curMap.set(key(i), e)
+  }
+  // 지난달에만 있던 항목도 포함 (이번 달 0원)
+  for (const i of prev ?? []) if (!curMap.has(key(i))) curMap.set(key(i), { item: { ...i, amount: 0 }, amount: 0 })
+  return [...curMap.entries()]
+    .filter(([, v]) => v.item.section !== 'balance')
+    .map(([k, { item, amount }]) => {
+      const p = prevMap.has(k) ? prevMap.get(k)! : null
+      const judged = JUDGED_SECTIONS.includes(item.section) && p !== null
+      return {
+        section: item.section,
+        section_label: item.section_label,
+        name: item.name,
+        current: amount,
+        previous: p,
+        diff: amount - (p ?? 0),
+        ratio: p ? (amount - p) / p : null,
+        verdict: judged ? (isPraise(amount, p!) ? 'praise' : isBoo(amount, p!) ? 'boo' : null) : null,
+      } as ItemChange
+    })
+    .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff))
+}
+
+/** 공동 항목 중 기간 합계 상위 n개의 월별 금액 */
+export function commonItemTrend(list: { month: string; items: SettlementItem[] }[], n = 6): { months: string[]; series: { name: string; values: number[] }[] } {
+  const months = list.map((s) => s.month).sort()
+  const totals = new Map<string, number>()
+  for (const s of list) for (const i of s.items) if (i.section === 'common') totals.set(i.name, (totals.get(i.name) ?? 0) + i.amount)
+  const names = [...totals.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([k]) => k)
+  return {
+    months,
+    series: names.map((name) => ({
+      name,
+      values: months.map((m) => list.find((s) => s.month === m)!.items.filter((i) => i.section === 'common' && i.name === name).reduce((a, i) => a + i.amount, 0)),
+    })),
+  }
+}
+
+/** 올해(또는 지정 연도) 누적 */
+export function yearSummary(trend: MonthTotals[], year: string) {
+  const ys = trend.filter((t) => t.month.startsWith(year))
+  const add = (f: (t: MonthTotals) => number) => ys.reduce((s, t) => s + f(t), 0)
+  const income = add((t) => t.income)
+  const saving = add((t) => t.bySection.saving)
+  return { months: ys.length, income, expense: add((t) => t.expense), net: add((t) => t.net), saving, savingRate: income ? saving / income : null }
+}

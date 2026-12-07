@@ -136,7 +136,8 @@ describe('개인 번호', () => {
     await t.login()
     await t.call('POST', '/api/members/m1/pin', { next: '4821' })
     const old = t.jar().tt_m_m1
-    expect((await t.call('POST', '/api/members/m1/pin', { next: '5555' })).status).toBe(401)
+    expect((await t.call('POST', '/api/members/m1/pin', { next: '5555' })).status).toBe(409) // 현재 번호 없이 → 이미 있음 안내
+    expect((await t.call('POST', '/api/members/m1/pin', { next: '5555', current: '0000' })).status).toBe(401) // 현재 번호 틀림
     expect((await t.call('POST', '/api/members/m1/pin', { next: '5555', current: '4821' })).status).toBe(200)
     expect((await t.call('GET', '/api/ledger/m1', undefined, { tt_m_m1: old })).status).toBe(401)
     expect((await t.call('GET', '/api/ledger/m1')).status).toBe(200)
@@ -161,6 +162,18 @@ describe('개인 번호', () => {
     expect((await t.call('POST', '/api/members/m1/pin', { next: '9090', current: ENTRA })).status).toBe(200)
     const l = await t.call('GET', '/api/ledger/m1')
     expect(l.data.entries).toHaveLength(1)
+  })
+
+  it('[PN-09] 다른 기기에서 이미 번호를 정했는데 "처음 정하기"로 요청 → 409(이미 있음), 실패로 세지 않음', async () => {
+    const t = setup()
+    await t.login()
+    await t.call('POST', '/api/members/m1/pin', { next: '4821' })
+    for (let i = 0; i < 6; i++) {
+      const r = await t.call('POST', '/api/members/m1/pin', { next: '9999' })
+      expect(r.status).toBe(409)
+      expect(r.data.alreadySet).toBe(true)
+    }
+    expect((await t.call('POST', '/api/members/m1/unlock', { pin: '4821' })).status).toBe(200) // 잠기지 않음
   })
 
   it('[PN-08] 번호는 해시로만 저장 (파일에 평문 없음)', async () => {

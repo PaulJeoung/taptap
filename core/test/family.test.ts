@@ -178,3 +178,69 @@ describe('개인 가계부 칭찬·야유', () => {
     expect(isValidPin(1234)).toBe(false)
   })
 })
+
+describe('분석 (개인 가계부 · 월 정산)', () => {
+  const items = [
+    { date: '2026-11-03', amount: 30_000, category_id: 'food', label: '점심' },
+    { date: '2026-11-20', amount: 10_000, category_id: 'living', label: '다이소' },
+    { date: '2026-12-01', amount: 20_000, category_id: 'food', label: '점심' }, // 화
+    { date: '2026-12-06', amount: 5_000, category_id: 'food', label: '커피' }, // 일
+  ]
+
+  it('[AN-01] 진행 중인 달: 오늘까지 합계·일평균·월말 예상, 지난달 같은 경과일 비교', async () => {
+    const { spendSummary } = await import('../src/family')
+    const s = spendSummary(items, 'month', '2026-12-07', '2026-12-07')
+    expect(s.range).toEqual({ from: '2026-12-01', to: '2026-12-31' })
+    expect([s.total, s.count, s.avg, s.dailyAvg]).toEqual([25_000, 2, 12_500, 3_571])
+    expect(s.forecast).toBe(Math.round((25_000 / 7) * 31))
+    expect(s.prevTotal).toBe(30_000) // 11/1~11/7 만
+  })
+
+  it('[AN-02] 지난 기간으로 이동하면 기간 전체·예상 없음', async () => {
+    const { spendSummary } = await import('../src/family')
+    const s = spendSummary(items, 'month', '2026-11-15', '2026-12-07')
+    expect([s.total, s.forecast]).toEqual([40_000, null])
+  })
+
+  it('[AN-03] 분류별·요일별·월별 합계, 많이 쓴 곳(이름별 합산)', async () => {
+    const f = await import('../src/family')
+    expect(f.spendByCategory(items).map((c) => [c.category_id, c.total])).toEqual([['food', 55_000], ['living', 10_000]])
+    expect(f.spendByDow(items.slice(2))).toEqual([0, 20_000, 0, 0, 0, 0, 5_000])
+    expect(f.spendByMonth(items)).toEqual({ '2026-11': 40_000, '2026-12': 25_000 })
+    expect(f.topLabels(items, 2)).toEqual([
+      { label: '점심', total: 50_000, count: 2, category_id: 'food' },
+      { label: '다이소', total: 10_000, count: 1, category_id: 'living' },
+    ])
+  })
+
+  const it2 = (o: Partial<import('../src/types').SettlementItem>) => ({ id: 'x', section: 'common', section_label: '공동', member_id: null, name: '', amount: 0, balance: null, note: '', sort: 0, source: 'manual', ...o }) as import('../src/types').SettlementItem
+  const oct = [it2({ section: 'income', section_label: '수입', name: '월급', amount: 4_000_000 }), it2({ section: 'saving', section_label: '저축', name: '적금', amount: 500_000 }), it2({ name: '외식', amount: 300_000 }), it2({ name: '장보기', amount: 200_000 }), it2({ section: 'loan', section_label: '대출', name: '아파트', amount: 1_000_000, balance: 90_000_000 })]
+  const nov = [it2({ section: 'income', section_label: '수입', name: '월급', amount: 4_000_000 }), it2({ section: 'saving', section_label: '저축', name: '적금', amount: 800_000 }), it2({ name: '외식', amount: 200_000 }), it2({ name: '장보기', amount: 260_000 }), it2({ name: '경조사', amount: 100_000 }), it2({ section: 'loan', section_label: '대출', name: '아파트', amount: 1_000_000, balance: 89_000_000 })]
+
+  it('[AN-04] 정산 월별 추이: 저축률·대출 잔액, 오래된 달부터', async () => {
+    const { settlementTrend } = await import('../src/family')
+    const t = settlementTrend([{ month: '2026-11', items: nov }, { month: '2026-10', items: oct }])
+    expect(t.map((x) => x.month)).toEqual(['2026-10', '2026-11'])
+    expect(t.map((x) => x.savingRate)).toEqual([0.125, 0.2])
+    expect(t.map((x) => x.loanBalance)).toEqual([90_000_000, 89_000_000])
+  })
+
+  it('[AN-05] 항목별 전월 대비: 지출성 섹션만 칭찬·야유, 저축 증가는 판정 안 함, 신규 항목 표시', async () => {
+    const { settlementItemChanges } = await import('../src/family')
+    const c = Object.fromEntries(settlementItemChanges(nov, oct).map((x) => [x.name, x]))
+    expect(c['외식']).toMatchObject({ previous: 300_000, diff: -100_000, verdict: 'praise' })
+    expect(c['장보기']).toMatchObject({ diff: 60_000, verdict: 'boo' })
+    expect(c['적금']).toMatchObject({ diff: 300_000, verdict: null })
+    expect(c['경조사']).toMatchObject({ previous: null, verdict: null })
+    expect(c['아파트'].verdict).toBeNull()
+  })
+
+  it('[AN-06] 공동 항목 추이(상위 n개) · 연간 누적', async () => {
+    const { commonItemTrend, settlementTrend, yearSummary } = await import('../src/family')
+    const list = [{ month: '2026-10', items: oct }, { month: '2026-11', items: nov }]
+    expect(commonItemTrend(list, 2)).toEqual({ months: ['2026-10', '2026-11'], series: [{ name: '외식', values: [300_000, 200_000] }, { name: '장보기', values: [200_000, 260_000] }] })
+    const y = yearSummary(settlementTrend(list), '2026')
+    expect(y).toMatchObject({ months: 2, income: 8_000_000, saving: 1_300_000 })
+    expect(y.savingRate).toBeCloseTo(0.1625)
+  })
+})

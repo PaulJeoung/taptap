@@ -183,7 +183,10 @@ export async function familyRoutes(c: FamilyCtx): Promise<Response | null> {
     if (!isValidPin(next)) throw new HttpError(400, '번호는 숫자 4~12자리로 정해 주세요.')
     if (safeEqual(next, c.entraPass)) throw new HttpError(400, '입장번호와 다른 번호로 정해 주세요.')
     if (mem.pin_hash) {
-      const current = String(b.current ?? '')
+      // 다른 기기에서 이미 번호를 정했는데 화면이 오래된 경우 → 실패로 세지 않고 안내
+      if (b.current === undefined || b.current === null || b.current === '')
+        throw new HttpError(409, '이미 번호가 정해져 있어요. 번호를 입력해 주세요.', { alreadySet: true })
+      const current = String(b.current)
       await c.attempt('member', () => verifyPin(current, mem.pin_hash))
     }
     const updated: MemberRow = { ...mem, pin_hash: hashPin(next), pin_set_at: c.now().toISOString(), must_change: false }
