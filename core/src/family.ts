@@ -519,3 +519,89 @@ export function yearSummary(trend: MonthTotals[], year: string) {
   const saving = add((t) => t.bySection.saving)
   return { months: ys.length, income, expense: add((t) => t.expense), net: add((t) => t.net), saving, savingRate: income ? saving / income : null }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 정산 카드 배치 (드래그로 바꾸고 저장, 모든 달에 같은 배치 적용)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const LAYOUT_COLUMNS = 4
+
+/** 섹션 카드의 고정 키 (구성원은 이름이 바뀌어도 유지되도록 id 기준) */
+export function sectionKey(s: { section: SettlementSection; section_label: string; member_id: string | null }): string {
+  return s.section === 'member' && s.member_id ? `member:${s.member_id}` : `${s.section}:${s.section_label}`
+}
+
+/** 저장된 배치가 없을 때 기본 열 (수입·잔액 | 대출·저축·기타 | 공동 | 구성원) */
+function defaultColumnOf(key: string): number {
+  if (key.startsWith('income:') || key.startsWith('balance:')) return 0
+  if (key.startsWith('loan:') || key.startsWith('saving:') || key.startsWith('other:')) return 1
+  if (key.startsWith('common:')) return 2
+  return 3
+}
+
+/**
+ * 이번 달 섹션들을 열에 배치.
+ *  - 저장된 배치의 순서를 따르고, 이번 달에 없는 섹션은 건너뜀
+ *  - 처음 보는 섹션은 (저장된 배치가 있으면) 가장 짧은 열 끝, (없으면) 기본 열에 배치
+ *  - size: 카드 높이 추정치(항목 수 등)
+ */
+export function arrangeSections<T extends { key: string; size: number }>(groups: T[], saved: string[][] | null, cols = LAYOUT_COLUMNS): T[][] {
+  const out: T[][] = Array.from({ length: cols }, () => [])
+  const byKey = new Map(groups.map((g) => [g.key, g]))
+  const placed = new Set<string>()
+  if (saved?.length) {
+    saved.forEach((col, i) => {
+      const target = Math.min(i, cols - 1) // 열 수가 줄었으면 남는 열은 마지막 열로
+      for (const k of col) {
+        const g = byKey.get(k)
+        if (g && !placed.has(k)) {
+          out[target].push(g)
+          placed.add(k)
+        }
+      }
+    })
+  }
+  const height = (c: T[]) => c.reduce((s, g) => s + g.size + 2, 0)
+  for (const g of groups) {
+    if (placed.has(g.key)) continue
+    let target: number
+    if (saved?.length) target = out.reduce((best, c, i) => (height(c) < height(out[best]) ? i : best), 0)
+    else target = Math.min(defaultColumnOf(g.key), cols - 1)
+    out[target].push(g)
+    placed.add(g.key)
+  }
+  return out
+}
+
+/** 좁은 화면: 열 순서대로 이어 붙인 뒤 n개 열 중 가장 짧은 열에 차례로 */
+export function reflowColumns<T extends { size: number }>(columns: T[][], n: number): T[][] {
+  const flat = columns.flat()
+  const out: T[][] = Array.from({ length: n }, () => [])
+  const h = (c: T[]) => c.reduce((s, g) => s + g.size + 2, 0)
+  for (const g of flat) out[out.reduce((b, c, i) => (h(c) < h(out[b]) ? i : b), 0)].push(g)
+  return out
+}
+
+/**
+ * 드래그로 바꾼 이번 달 배치를 저장용으로 합침.
+ * 이번 달에 없어서 화면에 안 보인 섹션은 원래 있던 열 끝에 그대로 남겨 다른 달 배치가 깨지지 않게 함.
+ */
+export function mergeLayout(visible: string[][], previous: string[][] | null): string[][] {
+  const shown = new Set(visible.flat())
+  const out = visible.map((c) => [...c])
+  ;(previous ?? []).forEach((col, i) => {
+    const t = Math.min(i, out.length - 1)
+    for (const k of col) if (!shown.has(k) && !out.some((c) => c.includes(k))) out[t].push(k)
+  })
+  return out
+}
+
+export function isValidLayout(v: unknown): v is string[][] {
+  return (
+    Array.isArray(v) &&
+    v.length >= 1 &&
+    v.length <= 6 &&
+    v.every((c) => Array.isArray(c) && c.length <= 60 && c.every((k) => typeof k === 'string' && k.length > 0 && k.length <= 80)) &&
+    new Set(v.flat()).size === v.flat().length
+  )
+}

@@ -244,3 +244,58 @@ describe('분석 (개인 가계부 · 월 정산)', () => {
     expect(y.savingRate).toBeCloseTo(0.1625)
   })
 })
+
+describe('정산 카드 배치', () => {
+  const g = (key: string, size = 2) => ({ key, size })
+  const month = [g('income:수입', 7), g('loan:대출', 2), g('saving:저축', 5), g('common:공동', 14), g('member:m1', 1), g('member:m2', 10), g('balance:잔액', 8)]
+
+  it('[LY-01] 구성원 키는 이름이 아니라 id (이름이 바뀌어도 자리 유지)', async () => {
+    const { sectionKey } = await import('../src/family')
+    expect(sectionKey({ section: 'member', section_label: '폴턍', member_id: 'm1' })).toBe('member:m1')
+    expect(sectionKey({ section: 'member', section_label: '아빠', member_id: 'm1' })).toBe('member:m1')
+    expect(sectionKey({ section: 'common', section_label: '공동', member_id: null })).toBe('common:공동')
+  })
+
+  it('[LY-02] 저장된 배치가 없으면 기본 열: 수입·잔액 | 대출·저축 | 공동 | 구성원', async () => {
+    const { arrangeSections } = await import('../src/family')
+    const cols = arrangeSections(month, null).map((c) => c.map((x) => x.key))
+    expect(cols).toEqual([['income:수입', 'balance:잔액'], ['loan:대출', 'saving:저축'], ['common:공동'], ['member:m1', 'member:m2']])
+  })
+
+  it('[LY-03] 저장된 배치 순서를 따르고, 이번 달에 없는 섹션은 건너뜀', async () => {
+    const { arrangeSections } = await import('../src/family')
+    const saved = [['common:공동'], ['income:수입', 'loan:대출', 'other:기타'], ['member:m2', 'member:m1'], ['saving:저축', 'balance:잔액']]
+    const cols = arrangeSections(month, saved).map((c) => c.map((x) => x.key))
+    expect(cols).toEqual([['common:공동'], ['income:수입', 'loan:대출'], ['member:m2', 'member:m1'], ['saving:저축', 'balance:잔액']])
+  })
+
+  it('[LY-04] 처음 보는 섹션은 가장 짧은 열 끝에 자동 배치', async () => {
+    const { arrangeSections } = await import('../src/family')
+    const saved = [['common:공동'], ['income:수입'], ['member:m1'], ['balance:잔액']]
+    const cols = arrangeSections([g('common:공동', 14), g('income:수입', 7), g('member:m1', 1), g('balance:잔액', 8), g('other:여행', 3)], saved)
+    expect(cols[2].map((x) => x.key)).toEqual(['member:m1', 'other:여행'])
+  })
+
+  it('[LY-05] 좁은 화면: 열 순서대로 이어 붙여 n열로 다시 배치', async () => {
+    const { arrangeSections, reflowColumns } = await import('../src/family')
+    const one = reflowColumns(arrangeSections(month, null), 1)
+    expect(one[0].map((x) => x.key)).toEqual(['income:수입', 'balance:잔액', 'loan:대출', 'saving:저축', 'common:공동', 'member:m1', 'member:m2'])
+    const two = reflowColumns(arrangeSections(month, null), 2)
+    expect(two.flat()).toHaveLength(7)
+  })
+
+  it('[LY-06] 저장 합치기: 이번 달에 안 보인 섹션은 원래 열 끝에 남김', async () => {
+    const { mergeLayout } = await import('../src/family')
+    const prev = [['income:수입', 'other:여행'], ['loan:대출'], ['common:공동'], ['member:m1']]
+    expect(mergeLayout([['common:공동'], ['income:수입', 'loan:대출'], [], ['member:m1']], prev)).toEqual([['common:공동', 'other:여행'], ['income:수입', 'loan:대출'], [], ['member:m1']])
+  })
+
+  it('[LY-07] 배치 형식 검증 (중복·형식 오류 거부)', async () => {
+    const { isValidLayout } = await import('../src/family')
+    expect(isValidLayout([['a'], ['b', 'c'], [], ['d']])).toBe(true)
+    expect(isValidLayout([['a'], ['a']])).toBe(false)
+    expect(isValidLayout([['']])).toBe(false)
+    expect(isValidLayout('x')).toBe(false)
+    expect(isValidLayout(Array(7).fill([]))).toBe(false)
+  })
+})

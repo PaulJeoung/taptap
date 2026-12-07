@@ -315,6 +315,21 @@ describe('월 정산', () => {
   })
 })
 
+describe('정산 카드 배치 저장', () => {
+  it('[LY-08] 입장번호로 저장·조회·기본으로 되돌리기, 잘못된 형식 400, 입장 전 401', async () => {
+    const t = setup()
+    expect((await t.call('GET', '/api/settings/settlement-layout')).status).toBe(401)
+    await t.login()
+    expect((await t.call('GET', '/api/settings/settlement-layout')).data).toEqual({ columns: null })
+    const cols = [['common:공동'], ['income:수입', 'loan:대출'], ['member:m1'], ['balance:잔액']]
+    expect((await t.call('PUT', '/api/settings/settlement-layout', { columns: cols })).status).toBe(200)
+    expect((await t.call('GET', '/api/settings/settlement-layout')).data.columns).toEqual(cols)
+    expect((await t.call('PUT', '/api/settings/settlement-layout', { columns: [['a'], ['a']] })).status).toBe(400)
+    expect((await t.call('PUT', '/api/settings/settlement-layout', { columns: null })).data).toEqual({ columns: null })
+    expect((await t.call('GET', '/api/settings/settlement-layout')).data.columns).toBeNull()
+  })
+})
+
 describe('조회 기간 (최근 1년 기본)', () => {
   it('[RG-01] 기본은 최근 1년만, 기간 지정 시 이전 거래 조회', async () => {
     const t = setup([

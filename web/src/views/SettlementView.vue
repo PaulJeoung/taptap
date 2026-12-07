@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Select from 'primevue/select'
 import Button from 'primevue/button'
 import InputNumber from 'primevue/inputnumber'
@@ -11,7 +11,8 @@ import Chart from 'primevue/chart'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
 import type { Settlement, SettlementItem, SettlementSection } from '@core/types'
-import { SECTION_LABEL, settlementTotals, settlementToText, type SettlementCheck } from '@core/family'
+import { arrangeSections, LAYOUT_COLUMNS, mergeLayout, reflowColumns, SECTION_LABEL, sectionKey, settlementTotals, settlementToText, type SettlementCheck } from '@core/family'
+import { VueDraggable } from 'vue-draggable-plus'
 import { addMonths } from '@core/dateUtil'
 import { api } from '@/api'
 import { useData } from '@/stores/data'
@@ -78,15 +79,55 @@ const prevTotals = computed(() => {
 const diff = (cur: number, prev?: number | null) => (prev ? (cur - prev) / prev : null)
 
 /** 섹션(라벨) 단위 묶음, 저장 순서 유지 */
-const groups = computed(() => {
-  const m = new Map<string, { key: string; section: SettlementSection; label: string; member_id: string | null; items: Draft[] }>()
+type Group = { key: string; size: number; section: SettlementSection; label: string; member_id: string | null; items: Draft[] }
+const groups = computed<Group[]>(() => {
+  const m = new Map<string, Group>()
   for (const d of [...draft.value].sort((a, b) => a.sort - b.sort)) {
-    const k = `${d.section}|${d.section_label}`
-    if (!m.has(k)) m.set(k, { key: k, section: d.section, label: d.section_label, member_id: d.member_id, items: [] })
-    m.get(k)!.items.push(d)
+    const k = sectionKey(d)
+    if (!m.has(k)) m.set(k, { key: k, size: 0, section: d.section, label: d.section_label, member_id: d.member_id, items: [] })
+    const g = m.get(k)!
+    g.items.push(d)
+    g.size = g.items.length
   }
   return [...m.values()]
 })
+
+// ── 카드 배치 (저장된 배치를 모든 달에 적용) ──
+const savedLayout = ref<string[][] | null>(null)
+const arranging = ref(false)
+const work = ref<string[][]>([])
+const layoutSaving = ref(false)
+
+// 화면 폭에 따른 열 수: 데스크탑 4열, 태블릿 2열, 휴대폰 1열
+const width = ref(window.innerWidth)
+const onResize = () => (width.value = window.innerWidth)
+window.addEventListener('resize', onResize)
+onBeforeUnmount(() => window.removeEventListener('resize', onResize))
+const colCount = computed(() => (width.value >= 1024 ? LAYOUT_COLUMNS : width.value >= 700 ? 2 : 1))
+
+const boardCols = computed(() => arrangeSections(groups.value, savedLayout.value, LAYOUT_COLUMNS))
+const displayCols = computed(() => (colCount.value === LAYOUT_COLUMNS ? boardCols.value : reflowColumns(boardCols.value, colCount.value)))
+const groupByKey = computed(() => new Map(groups.value.map((g) => [g.key, g])))
+
+function startArrange() {
+  work.value = boardCols.value.map((c) => c.map((g) => g.key))
+  arranging.value = true
+}
+async function saveLayout(columns: string[][] | null) {
+  layoutSaving.value = true
+  try {
+    const r = await api.saveSettlementLayout(columns)
+    savedLayout.value = r.columns
+    arranging.value = false
+    toast.add({ severity: 'success', summary: columns ? '배치를 저장했어요' : '기본 배치로 되돌렸어요', detail: '모든 달에 같은 배치로 보여요.', life: 2000 })
+  } catch (e) {
+    toast.add({ severity: 'error', summary: '배치 저장 실패', detail: (e as Error).message, life: 4000 })
+  } finally {
+    layoutSaving.value = false
+  }
+}
+const finishArrange = () => saveLayout(mergeLayout(work.value, savedLayout.value))
+onMounted(() => api.settlementLayout().then((r) => (savedLayout.value = r.columns)).catch(() => undefined))
 const prevLabelTotal = (label: string) => prevTotals.value?.byLabel.find((x) => x.label === label)?.total ?? null
 
 function touch() {
@@ -280,7 +321,10 @@ const chartOpts = computed(() => ({
 }))
 
 const prevMonthLabel = computed(() => prevOf(month.value)?.month ?? null)
-watch(month, () => (editing.value = false))
+watch(month, () => {
+  editing.value = false
+  arranging.value = false
+})
 const canEdit = computed(() => session.admin)
 const nextMonth = () => (month.value = addMonths(`${month.value}-01`, 1).slice(0, 7))
 const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(0, 7))
@@ -297,7 +341,15 @@ const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(
       <div class="row">
         <SelectButton v-model="tab" :options="[{ label: '기록', value: 'records' }, { label: '분석', value: 'analysis' }]" option-label="label" option-value="value" :allow-empty="false" size="small" />
         <Button label="텍스트 복사" icon="pi pi-copy" severity="secondary" size="small" text @click="copyText" />
-        <template v-if="canEdit && tab === 'records'">
+        <template v-if="tab === 'records' && draft.length && !editing">
+          <Button v-if="!arranging" label="배치 바꾸기" icon="pi pi-th-large" size="small" severity="secondary" text @click="startArrange" />
+          <template v-else>
+            <Button label="기본 배치로" size="small" text severity="secondary" :disabled="layoutSaving" @click="saveLayout(null)" />
+            <Button label="취소" size="small" text :disabled="layoutSaving" @click="arranging = false" />
+            <Button label="완료" icon="pi pi-check" size="small" :loading="layoutSaving" @click="finishArrange" />
+          </template>
+        </template>
+        <template v-if="canEdit && tab === 'records' && !arranging">
           <Button v-if="!editing" label="편집" icon="pi pi-pencil" size="small" @click="editing = true" />
           <Button v-else label="저장" icon="pi pi-check" size="small" :loading="saving" :disabled="!dirty" @click="save" />
         </template>
@@ -333,44 +385,59 @@ const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(
         <KpiCard v-if="totals.assets" label="통장 잔액 합계" :value="won(totals.assets)" :sub="prevTotals?.assets ? `전월 대비 ${signedPct(diff(totals.assets, prevTotals.assets))}` : undefined" />
       </div>
 
-      <div class="sections">
-        <div v-for="g in groups" :key="g.key" class="card sec" :style="{ borderTopColor: SECTION_COLOR[g.section] }">
-          <div class="card-title">
-            <h2>
-              {{ g.label }}
-              <span class="kind" :style="{ color: SECTION_COLOR[g.section] }">{{ SECTION_NAMES[g.section] }}</span>
-            </h2>
-            <div class="right">
-              <div class="num" style="font-weight: 700">{{ won(g.items.reduce((s, x) => s + x.amount, 0)) }}</div>
-              <div v-if="prevLabelTotal(g.label) !== null" class="small muted">전월 {{ num(prevLabelTotal(g.label)!) }}</div>
-            </div>
+      <div v-if="arranging" class="arrange-hint muted small"><i class="pi pi-arrows-alt" /> 카드를 끌어서 원하는 열·순서로 옮기고 "완료"를 누르세요. 모든 달에 같은 배치가 적용돼요.</div>
+      <div v-if="arranging" class="board arrange">
+        <VueDraggable v-for="(_, ci) in work" :key="ci" v-model="work[ci]" group="settlement-sections" :animation="150" ghost-class="ghost" class="col drop">
+          <div v-for="k in work[ci]" :key="k" class="card mini" :style="{ borderLeftColor: SECTION_COLOR[groupByKey.get(k)?.section ?? 'other'] }">
+            <i class="pi pi-bars muted" />
+            <b>{{ groupByKey.get(k)?.label ?? k }}</b>
+            <span class="muted small">{{ groupByKey.get(k)?.items.length ?? 0 }}항목</span>
+            <span class="spacer" />
+            <span class="num small">{{ num((groupByKey.get(k)?.items ?? []).reduce((s, x) => s + x.amount, 0)) }}</span>
           </div>
+        </VueDraggable>
+      </div>
 
-          <table v-if="!editing" class="tbl">
-            <tr v-for="d in g.items" :key="d.key">
-              <td>{{ d.name }} <span v-if="d.note" class="muted small">({{ d.note }})</span></td>
-              <td class="right num">
-                {{ num(d.amount) }}
-                <div v-if="d.balance !== null" class="muted small">잔액 {{ num(d.balance) }}</div>
-              </td>
-            </tr>
-          </table>
+      <div v-else class="board" :style="{ gridTemplateColumns: `repeat(${colCount}, minmax(0, 1fr))` }">
+        <div v-for="(col, ci) in displayCols" :key="ci" class="col">
+            <div v-for="g in col" :key="g.key" class="card sec" :style="{ borderTopColor: SECTION_COLOR[g.section] }">
+              <div class="card-title">
+                <h2>
+                  {{ g.label }}
+                  <span class="kind" :style="{ color: SECTION_COLOR[g.section] }">{{ SECTION_NAMES[g.section] }}</span>
+                </h2>
+                <div class="right">
+                  <div class="num" style="font-weight: 700">{{ won(g.items.reduce((s, x) => s + x.amount, 0)) }}</div>
+                  <div v-if="prevLabelTotal(g.label) !== null" class="small muted">전월 {{ num(prevLabelTotal(g.label)!) }}</div>
+                </div>
+              </div>
 
-          <div v-else class="edit">
-            <div v-for="d in g.items" :key="d.key" class="erow">
-              <InputText v-model="d.name" placeholder="항목" size="small" class="en" @input="touch" />
-              <InputNumber v-model="d.amount" locale="ko-KR" size="small" class="ea" @input="touch" />
-              <InputNumber v-if="g.section === 'loan'" v-model="d.balance" placeholder="잔액" locale="ko-KR" size="small" class="ea" @input="touch" />
-              <InputText v-model="d.note" placeholder="메모" size="small" class="enote" @input="touch" />
-              <span v-if="d.source !== 'manual'" class="src">{{ { text: '붙여넣기', card: '카드', ledger: '가계부', manual: '' }[d.source] }}</span>
-              <Button icon="pi pi-times" text rounded size="small" severity="secondary" aria-label="항목 삭제" @click="removeItem(d)" />
+              <table v-if="!editing" class="tbl">
+                <tr v-for="d in g.items" :key="d.key">
+                  <td>{{ d.name }} <span v-if="d.note" class="muted small">({{ d.note }})</span></td>
+                  <td class="right num">
+                    {{ num(d.amount) }}
+                    <div v-if="d.balance !== null" class="muted small">잔액 {{ num(d.balance) }}</div>
+                  </td>
+                </tr>
+              </table>
+
+              <div v-else class="edit">
+                <div v-for="d in g.items" :key="d.key" class="erow">
+                  <InputText v-model="d.name" placeholder="항목" size="small" class="en" @input="touch" />
+                  <InputNumber v-model="d.amount" locale="ko-KR" size="small" class="ea" @input="touch" />
+                  <InputNumber v-if="g.section === 'loan'" v-model="d.balance" placeholder="잔액" locale="ko-KR" size="small" class="ea" @input="touch" />
+                  <InputText v-model="d.note" placeholder="메모" size="small" class="enote" @input="touch" />
+                  <span v-if="d.source !== 'manual'" class="src">{{ { text: '붙여넣기', card: '카드', ledger: '가계부', manual: '' }[d.source] }}</span>
+                  <Button icon="pi pi-times" text rounded size="small" severity="secondary" aria-label="항목 삭제" @click="removeItem(d)" />
+                </div>
+                <div class="row">
+                  <Button label="항목 추가" icon="pi pi-plus" text size="small" @click="addItem(g)" />
+                  <span class="spacer" />
+                  <Button label="섹션 삭제" text size="small" severity="danger" @click="removeGroup(g.label, g.section)" />
+                </div>
+              </div>
             </div>
-            <div class="row">
-              <Button label="항목 추가" icon="pi pi-plus" text size="small" @click="addItem(g)" />
-              <span class="spacer" />
-              <Button label="섹션 삭제" text size="small" severity="danger" @click="removeGroup(g.label, g.section)" />
-            </div>
-          </div>
         </div>
       </div>
 
@@ -427,7 +494,18 @@ const prevMonth = () => (month.value = addMonths(`${month.value}-01`, -1).slice(
 
 <style scoped>
 .tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.sections { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); align-items: start; }
+.board { display: grid; gap: 12px; align-items: start; }
+.board .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.board.arrange { grid-template-columns: repeat(4, minmax(220px, 1fr)); overflow-x: auto; }
+.sec .card-title { flex-wrap: wrap; align-items: flex-start; }
+.sec .card-title h2 { white-space: nowrap; }
+.mini b, .mini .small { white-space: nowrap; }
+.mini b { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.col.drop { min-height: 120px; padding: 8px; border: 2px dashed var(--p-content-border-color); border-radius: 12px; }
+.mini { display: flex; align-items: center; gap: 8px; padding: 10px 12px; cursor: grab; border-left: 4px solid; border-radius: 0 10px 10px 0; touch-action: none; user-select: none; }
+.mini:active { cursor: grabbing; }
+.ghost { opacity: 0.4; }
+.arrange-hint { padding: 0 4px; }
 .sec { border-top: 3px solid; border-radius: 0 0 12px 12px; }
 .kind { font-size: 11px; font-weight: 600; margin-left: 6px; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 14px; }

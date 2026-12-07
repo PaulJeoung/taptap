@@ -7,7 +7,7 @@
 import { randomUUID } from 'node:crypto'
 import type { LedgerEntry, MemberRow, Settlement, SettlementItem, SettlementSection, SettlementSource } from '../../core/src/types'
 import {
-  DEFAULT_COMMON_MAPPING, isValidPin, monthRange, parseSettlementText, publicMember, sectionsToItems, SECTION_ORDER, suggestCommon,
+  DEFAULT_COMMON_MAPPING, isValidLayout, isValidPin, monthRange, parseSettlementText, publicMember, sectionsToItems, SECTION_ORDER, suggestCommon,
 } from '../../core/src/family'
 import { cookieHeader, hashPin, memberCookie, MEMBER_TTL_SEC, parseCookies, safeEqual, signMemberToken, verifyMemberToken, verifyPin } from './auth'
 import { HttpError, isMonth, isStr, isYmd, json, readBody } from './http'
@@ -30,6 +30,7 @@ export interface FamilyCtx {
 }
 
 const COMMON_MAPPING_KEY = 'common_mapping'
+const LAYOUT_KEY = 'settlement_layout'
 const SOURCES: SettlementSource[] = ['manual', 'text', 'card', 'ledger']
 
 function needViewer(c: FamilyCtx) {
@@ -266,6 +267,26 @@ export async function familyRoutes(c: FamilyCtx): Promise<Response | null> {
       }
       await repo.setSetting(COMMON_MAPPING_KEY, out)
       return json(out)
+    }
+  }
+
+  // 정산 카드 배치 (가족 공용, 화면 배치만이라 입장번호로 변경 가능)
+  if (p === '/api/settings/settlement-layout') {
+    needViewer(c)
+    if (m === 'GET') {
+      const v = await repo.getSetting<string[][]>(LAYOUT_KEY)
+      return json({ columns: v?.length ? v : null }) // 빈 배열 = 기본 배치
+    }
+    if (m === 'PUT') {
+      const b = await readBody(c.req)
+      if (b.columns === null) {
+        // DB 의 value 칸은 NULL 불가 → 빈 배열로 저장해 '기본 배치'를 표시
+        await repo.setSetting(LAYOUT_KEY, [])
+        return json({ columns: null })
+      }
+      if (!isValidLayout(b.columns)) throw new HttpError(400, '배치 형식이 올바르지 않습니다.')
+      await repo.setSetting(LAYOUT_KEY, b.columns)
+      return json({ columns: b.columns })
     }
   }
 
