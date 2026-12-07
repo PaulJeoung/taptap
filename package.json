@@ -2,7 +2,7 @@
   "name": "taptap-dashboard",
   "version": "0.1.0",
   "private": true,
-  "description": "삼성 탭탭 — 가족 카드 가계부 대시보드 (삼성카드 이용내역 엑셀 → 분석)",
+  "description": "머니탭탭 — 가족 카드·개인 가계부·월 정산 (삼성카드 이용내역 엑셀 → 분석)",
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",

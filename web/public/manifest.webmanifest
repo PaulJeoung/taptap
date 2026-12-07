@@ -1,7 +1,7 @@
 {
-  "name": "삼성 탭탭",
-  "short_name": "삼성 탭탭",
-  "description": "가족 카드 가계부",
+  "name": "머니탭탭",
+  "short_name": "머니탭탭",
+  "description": "가족 카드·개인 가계부·월 정산",
   "lang": "ko",
   "start_url": "/",
   "scope": "/",

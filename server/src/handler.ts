@@ -8,6 +8,10 @@ import { transactionsToCsv } from '../../core/src/csv'
 import { COOKIE, cookieHeader, LOCK, parseCookies, safeEqual, signToken, TTL_SEC, verifyToken, type Role, type TurnstileVerifier } from './auth'
 import type { AttemptKind, Repo } from './repo'
 import { SCHEMA_SQL } from './schemaSql'
+import { download, HttpError, isStr, isYmd, json, readBody } from './http'
+import { familyRoutes } from './familyRoutes'
+import { publicMember } from '../../core/src/family'
+import { addDays } from '../../core/src/dateUtil'
 
 export interface Deps {
   repo: Repo
@@ -16,15 +20,6 @@ export interface Deps {
   sessionSecret: string
   verifyTurnstile: TurnstileVerifier
   now?: () => Date
-}
-
-class HttpError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message)
-  }
 }
 
 const MAX_UPLOAD = 6 * 1024 * 1024 // Netlify 함수 요청 한도
@@ -61,21 +56,6 @@ function deadlineRepo(repo: Repo, budgetMs = DB_DEADLINE_MS): Repo {
     },
   })
 }
-
-function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
-  })
-}
-
-function download(body: string, name: string, type: string): Response {
-  return new Response(body, {
-    headers: { 'Content-Type': type, 'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store' },
-  })
-}
-
-const isStr = (v: unknown, max = 200): v is string => typeof v === 'string' && v.length <= max
 
 export function clientIp(req: Request): string {
   return (
@@ -158,26 +138,27 @@ export function createHandler(deps: Deps) {
   }
 
   async function checkPass(repo: Repo, kind: AttemptKind, ip: string, given: unknown, expected: string) {
-    const since = new Date(nowDate().getTime() - LOCK.windowMin * 60_000).toISOString()
-    const f = await repo.failures(kind, ip, since)
-    if (f.ip >= LOCK.perIp || f.total >= LOCK.global)
-      throw new HttpError(429, `입력 실패가 많아 ${LOCK.windowMin}분간 잠겼습니다. 잠시 후 다시 시도하세요.`)
-    const ok = isStr(given, 64) && expected.length > 0 && safeEqual(given, expected)
-    await repo.recordAttempt(kind, ip, ok)
-    if (!ok) throw new HttpError(401, '번호가 올바르지 않습니다.')
+    await attempt(repo, kind, ip, () => isStr(given, 64) && expected.length > 0 && safeEqual(given, expected))
   }
 
   const secure = (req: Request) =>
     new URL(req.url).protocol === 'https:' || req.headers.get('x-forwarded-proto') === 'https'
 
-  async function body(req: Request): Promise<Record<string, unknown>> {
-    try {
-      const b = await req.json()
-      return b && typeof b === 'object' ? (b as Record<string, unknown>) : {}
-    } catch {
-      throw new HttpError(400, '요청 형식이 올바르지 않습니다.')
-    }
+  const body = readBody
+
+  /** 번호 입력 잠금 확인 → 확인 → 기록 (입장·관리·구성원 번호 공통) */
+  async function attempt(repo: Repo, kind: AttemptKind, ip: string, ok: () => boolean) {
+    const since = new Date(nowDate().getTime() - LOCK.windowMin * 60_000).toISOString()
+    const f = await repo.failures(kind, ip, since)
+    if (f.ip >= LOCK.perIp || f.total >= LOCK.global)
+      throw new HttpError(429, `입력 실패가 많아 ${LOCK.windowMin}분간 잠겼습니다. 잠시 후 다시 시도하세요.`)
+    const good = ok()
+    await repo.recordAttempt(kind, ip, good)
+    if (!good) throw new HttpError(401, '번호가 올바르지 않습니다.')
   }
+
+  /** 화면 기본 조회 기간: 최근 1년 */
+  const defaultFrom = () => addDays(nowDate().toISOString().slice(0, 10), -365)
 
   async function route(req: Request, repo: Repo): Promise<Response> {
     const url = new URL(req.url)
@@ -215,18 +196,30 @@ export function createHandler(deps: Deps) {
     // ── 보기 (입장 번호) ──
     if (m === 'GET' && p === '/api/state') {
       require(req, 'viewer')
-      return json(await repo.load())
+      // 기본은 최근 1년치만 (DB→서버 전송량 절약). 더 이전은 /api/transactions 로 기간 지정 조회
+      const from = url.searchParams.get('from') ?? defaultFrom()
+      if (!isYmd(from)) throw new HttpError(400, '기간 형식이 올바르지 않습니다.')
+      return json({ ...(await repo.load({ from })), from })
+    }
+
+    if (m === 'GET' && p === '/api/transactions') {
+      require(req, 'viewer')
+      const from = url.searchParams.get('from')
+      const to = url.searchParams.get('to')
+      if (!isYmd(from) || (to !== null && !isYmd(to))) throw new HttpError(400, '조회 시작일(from)을 지정해 주세요.')
+      return json(await repo.loadTransactions({ from, to: to ?? undefined }))
     }
 
     const txMatch = p.match(/^\/api\/transactions\/([^/]+)$/)
     if (m === 'PATCH' && txMatch) {
       const s = require(req, 'viewer')
       const id = decodeURIComponent(txMatch[1])
-      const { category_id, memo, tags, apply_to_merchant } = await body(req)
+      const { category_id, memo, tags, apply_to_merchant, member_id } = await body(req)
       if (apply_to_merchant && !s.admin) throw new HttpError(403, '가맹점 전체 적용(분류 규칙 변경)은 관리 번호가 필요합니다.')
-      const store = await repo.load()
-      const cur = store.transactions.find((t) => t.id === id)
+      // 필요한 데이터만 조회 (전체 거래를 읽지 않음)
+      const [cur] = await repo.loadTransactions({ ids: [id] })
       if (!cur) throw new HttpError(404, '거래를 찾을 수 없습니다.')
+      const store = category_id !== undefined ? { categories: await repo.loadCategories(), rules: apply_to_merchant ? await repo.loadRules() : [] } : null
       const now = nowDate().toISOString()
       let tx: Transaction = { ...cur, updated_at: now }
       if (memo !== undefined) {
@@ -237,9 +230,17 @@ export function createHandler(deps: Deps) {
         if (!Array.isArray(tags) || tags.length > 20 || !tags.every((x) => isStr(x, 30))) throw new HttpError(400, '태그 형식이 올바르지 않습니다.')
         tx.tags = [...new Set((tags as string[]).map((x) => x.trim()).filter(Boolean))]
       }
+      if (member_id !== undefined) {
+        if (member_id === null || member_id === '') tx.member_id = null
+        else {
+          const members = await repo.loadMembers()
+          if (!members.some((x) => x.id === member_id)) throw new HttpError(400, '없는 구성원입니다.')
+          tx.member_id = String(member_id)
+        }
+      }
       const upserts: Transaction[] = []
       let rules: MerchantRule[] | undefined
-      if (category_id !== undefined) {
+      if (category_id !== undefined && store) {
         if (!store.categories.some((c) => c.id === category_id)) throw new HttpError(400, '없는 업종입니다.')
         tx = { ...tx, category_id: category_id as string, category_source: 'manual' }
         if (apply_to_merchant) {
@@ -249,7 +250,7 @@ export function createHandler(deps: Deps) {
             { id: `u_${randomUUID()}`, pattern, match: 'exact', category_id: category_id as string, priority: 0, source: 'user' },
           ]
           const sorted = sortRules(rules)
-          for (const t of store.transactions) {
+          for (const t of await repo.loadTransactions({ merchantNorm: tx.merchant_norm })) {
             if (t.id !== id && t.category_source === 'rule' && t.merchant_norm === tx.merchant_norm)
               upserts.push({ ...t, category_id: categorize(t.merchant_raw, sorted), updated_at: now })
           }
@@ -265,11 +266,10 @@ export function createHandler(deps: Deps) {
     if (m === 'PUT' && p === '/api/categories') {
       require(req, 'admin')
       const categories = validateCategories(await req.json().catch(() => null))
-      const store = await repo.load()
       const ids = new Set(categories.map((c) => c.id))
       if (!ids.has(UNCATEGORIZED)) throw new HttpError(400, '미분류(uncategorized) 업종은 삭제할 수 없습니다.')
-      const used = store.transactions.find((t) => !ids.has(t.category_id)) ?? store.rules.find((r) => !ids.has(r.category_id))
-      if (used) throw new HttpError(400, `거래나 규칙에 사용 중인 업종은 삭제할 수 없습니다: ${used.category_id}`)
+      const used = (await repo.usedCategoryIds()).find((id) => !ids.has(id))
+      if (used) throw new HttpError(400, `거래·규칙·가계부에 사용 중인 업종은 삭제할 수 없습니다: ${used}`)
       await repo.commit({ categories })
       return json(categories)
     }
@@ -358,18 +358,36 @@ export function createHandler(deps: Deps) {
       require(req, 'admin')
       const name = decodeURIComponent(exp[1])
       if (name === 'schema.sql') return download(SCHEMA_SQL, name, 'text/plain; charset=utf-8')
-      const s = await repo.load()
+      const [s, members, settlements] = await Promise.all([repo.load(), repo.loadMembers(), repo.listSettlements(1000)])
       const files: Record<string, () => string> = {
         'transactions.csv': () => transactionsToCsv(s.transactions),
         'transactions.json': () => JSON.stringify(s.transactions, null, 2),
         'categories.json': () => JSON.stringify(s.categories, null, 2),
         'merchant_rules.json': () => JSON.stringify(s.rules, null, 2),
         'imports.json': () => JSON.stringify(s.imports, null, 2),
+        'members.json': () => JSON.stringify(members.map(publicMember), null, 2),
+        'settlements.json': () => JSON.stringify(settlements, null, 2),
       }
       const make = files[name]
       if (!make) throw new HttpError(404, '알 수 없는 내보내기 파일입니다.')
       return download(make(), name, name.endsWith('.csv') ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8')
     }
+
+    const fam = await familyRoutes({
+      repo,
+      req,
+      path: p,
+      method: m,
+      entraPass: deps.entraPass,
+      sessionSecret: deps.sessionSecret,
+      now: nowDate,
+      nowSec,
+      secure: secure(req),
+      ip: clientIp(req),
+      session: session(req),
+      attempt: (kind, ok) => attempt(repo, kind, clientIp(req), ok),
+    })
+    if (fam) return fam
 
     throw new HttpError(404, '없는 주소입니다.')
   }
@@ -378,7 +396,7 @@ export function createHandler(deps: Deps) {
     try {
       return await route(req, deadlineRepo(deps.repo))
     } catch (e) {
-      if (e instanceof HttpError) return json({ error: e.message }, e.status)
+      if (e instanceof HttpError) return json({ error: e.message, ...(e.extra ?? {}) }, e.status)
       console.error(e)
       if (isSlow(e)) return json({ error: 'DB 응답이 늦습니다. 잠시 후 다시 시도해 주세요.' }, 503)
       if (isDbUnreachable(e)) return json({ error: 'DB에 연결하지 못했습니다. 서버 설정(DATABASE_URL)을 확인해 주세요.' }, 503)

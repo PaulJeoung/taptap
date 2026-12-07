@@ -37,6 +37,12 @@ function move(n: number) {
 }
 
 const s = computed(() => summarize(data.transactions, kind.value, refDate.value))
+// 화면에서 1년보다 이전 기간을 보면 그 구간만 추가로 불러옴 (12개월 추이 포함)
+watch(
+  () => [s.value.range.from, addMonths(`${refDate.value.slice(0, 7)}-01`, -11)],
+  ([a, b]) => data.ensureFrom(a < b ? a : b),
+  { immediate: true },
+)
 const txs = computed(() => filterRange(data.transactions, s.value.range))
 const cats = computed(() => byCategory(txs.value))
 const topAmt = computed(() => topMerchants(txs.value, 10, 'total'))

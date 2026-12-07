@@ -60,6 +60,8 @@ const EXPORTS = [
   { file: 'categories.json', label: '업종 JSON' },
   { file: 'merchant_rules.json', label: '분류규칙 JSON' },
   { file: 'imports.json', label: '가져오기 이력 JSON' },
+  { file: 'members.json', label: '구성원 JSON' },
+  { file: 'settlements.json', label: '월 정산 JSON' },
   { file: 'schema.sql', label: 'DB 스키마 SQL' },
 ]
 </script>

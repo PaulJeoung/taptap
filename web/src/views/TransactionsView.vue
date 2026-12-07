@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import InputText from 'primevue/inputtext'
@@ -26,6 +26,8 @@ const cats = ref<string[]>([])
 const dates = ref<Date[] | null>(null)
 const showCancelled = ref(false)
 const editing = ref<Transaction | null>(null)
+
+watch(dates, (d) => d?.[0] && data.ensureFrom(ymd(d[0])))
 
 const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 

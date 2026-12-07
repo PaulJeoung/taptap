@@ -23,6 +23,7 @@ const visible = computed({
   set: (v) => !v && emit('close'),
 })
 const category = ref('')
+const memberId = ref<string | null>(null)
 const applyAll = ref(true)
 const memo = ref('')
 const tags = ref('')
@@ -33,6 +34,7 @@ watch(
   (t) => {
     if (!t) return
     category.value = t.category_id
+    memberId.value = t.member_id ?? null
     applyAll.value = session.admin
     memo.value = t.memo
     tags.value = t.tags.join(', ')
@@ -52,6 +54,7 @@ async function save() {
     await data.updateTx(props.tx.id, {
       memo: memo.value.trim(),
       tags: tags.value.split(',').map((s) => s.trim()).filter(Boolean),
+      ...(memberId.value !== (props.tx.member_id ?? null) ? { member_id: memberId.value } : {}),
       ...(changedCat ? { category_id: category.value, apply_to_merchant: session.admin && applyAll.value } : {}),
     })
     toast.add({ severity: 'success', summary: '저장됨', life: 1800 })
@@ -89,6 +92,16 @@ async function save() {
       <label v-if="category !== tx.category_id && session.admin" class="row small">
         <Checkbox v-model="applyAll" binary />
         '{{ tx.merchant_norm }}' 의 다른 거래({{ sameMerchantCount }}건)와 앞으로 들어올 거래에도 적용
+      </label>
+      <label class="grid" style="gap: 4px">
+        <span class="small muted">사용한 사람</span>
+        <Select
+          v-model="memberId"
+          :options="[{ id: null, name: '공동 (가족)' }, ...data.activeMembers]"
+          option-label="name"
+          option-value="id"
+        />
+        <span class="small muted">지정하면 그 사람 개인 가계부에 함께 잡히고, 정산의 공동 카드 합계에서는 빠져요.</span>
       </label>
       <label class="grid" style="gap: 4px">
         <span class="small muted">메모</span>

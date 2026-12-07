@@ -62,6 +62,7 @@ export function tx(p: Partial<Transaction> & Pick<Transaction, 'approved_date' |
     source_import_id: 'imp',
     created_at: '',
     updated_at: '',
+    member_id: null,
     ...p,
   }
 }

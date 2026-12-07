@@ -22,6 +22,7 @@ watch(
 )
 
 const range = computed(() => periodRange('month', month.value))
+watch(month, (m) => data.ensureFrom(m), { immediate: true })
 const txs = computed(() => filterRange(data.transactions, range.value))
 const days = computed(() => byDay(txs.value))
 const total = computed(() => sumAmount(txs.value))

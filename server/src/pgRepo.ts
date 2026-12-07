@@ -1,7 +1,8 @@
 import postgres from 'postgres'
-import type { Category, ImportReport, MerchantRule, Store, Transaction } from '../../core/src/types'
+import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, Settlement, Store, Transaction } from '../../core/src/types'
+import { DEFAULT_MEMBERS } from '../../core/src/family'
 import { DEFAULT_CATEGORIES, defaultRules } from '../../core/src/categorize'
-import type { AttemptKind, Commit, ImportCommit, ImportContext, Repo } from './repo'
+import type { AttemptKind, Commit, DateRange, ImportCommit, ImportContext, Repo, TxFilter } from './repo'
 
 type Sql = ReturnType<typeof postgres>
 
@@ -22,16 +23,16 @@ const TX_SELECT = `
   merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw,
   points_used, settle_date::text as settle_date, category_id, category_source, memo, tags, region, source_import_id,
   to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
-  to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at`
+  to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at, member_id`
 
 const TX_RECORD = `
   id text, tx_key text, card_last4 text, member_type text, approved_at text, approved_date date, approved_time text,
   merchant_raw text, merchant_norm text, amount integer, installment_type text, installment_months integer,
   approval_no text, status text, cancel_raw text, points_used integer, settle_date date, category_id text,
-  category_source text, memo text, tags jsonb, region text, source_import_id text, created_at timestamptz, updated_at timestamptz`
+  category_source text, memo text, tags jsonb, region text, source_import_id text, created_at timestamptz, updated_at timestamptz, member_id text`
 
 const TX_COLS =
-  'id, tx_key, card_last4, member_type, approved_at, approved_date, approved_time, merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw, points_used, settle_date, category_id, category_source, memo, tags, region, source_import_id, created_at, updated_at'
+  'id, tx_key, card_last4, member_type, approved_at, approved_date, approved_time, merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw, points_used, settle_date, category_id, category_source, memo, tags, region, source_import_id, created_at, updated_at, member_id'
 
 const TX_UPDATE = TX_COLS.split(', ')
   .filter((c) => c !== 'id' && c !== 'tx_key' && c !== 'created_at')
@@ -99,15 +100,177 @@ export class PgRepo implements Repo {
     return this.sql.json(v as postgres.JSONValue)
   }
 
-  async load(): Promise<Store> {
+  async load(range: DateRange = {}): Promise<Store> {
     const [{ s }] = await this.sql.unsafe(`
       select json_build_object(
-        'transactions', coalesce((select json_agg(t order by t.approved_at desc) from (select ${TX_SELECT} from taptap.transactions) t), '[]'::json),
+        'transactions', coalesce((select json_agg(t order by t.approved_at desc) from (select ${TX_SELECT} from taptap.transactions
+                          where ($1::date is null or approved_date >= $1::date) and ($2::date is null or approved_date <= $2::date)) t), '[]'::json),
         'categories',   coalesce((select json_agg(c order by c.sort) from (select id, name, color, icon, budget, sort from taptap.categories) c), '[]'::json),
         'rules',        coalesce((select json_agg(r) from (select id, pattern, match, category_id, priority, source from taptap.merchant_rules) r), '[]'::json),
         'imports',      coalesce((select json_agg(i.report order by i.imported_at desc) from (select report, imported_at from taptap.imports order by imported_at desc limit 200) i), '[]'::json)
-      ) as s`)
+      ) as s`,
+      [range.from ?? null, range.to ?? null],
+    )
     return toStore(s)
+  }
+
+  async loadTransactions(f: TxFilter): Promise<Transaction[]> {
+    const [{ s }] = await this.sql.unsafe(
+      `select coalesce(json_agg(t order by t.approved_at desc), '[]'::json) as s from (
+         select ${TX_SELECT} from taptap.transactions
+         where ($1::date is null or approved_date >= $1::date) and ($2::date is null or approved_date <= $2::date)
+           and ($3::jsonb is null or id in (select jsonb_array_elements_text($3::jsonb)))
+           and ($4::text is null or merchant_norm = $4::text)
+           and ($5::text is null or member_id = $5::text)) t`,
+      [f.from ?? null, f.to ?? null, f.ids ? this.json(f.ids) : null, f.merchantNorm ?? null, f.memberId ?? null],
+    )
+    return s as Transaction[]
+  }
+
+  async loadCategories(): Promise<Category[]> {
+    const [{ s }] = await this.sql.unsafe(
+      `select coalesce(json_agg(c order by c.sort), '[]'::json) as s from (select id, name, color, icon, budget, sort from taptap.categories) c`,
+    )
+    return (s as Category[]).length ? (s as Category[]) : DEFAULT_CATEGORIES
+  }
+
+  async loadRules(): Promise<MerchantRule[]> {
+    const [{ s, n }] = await this.sql.unsafe(
+      `select coalesce((select json_agg(r) from (select id, pattern, match, category_id, priority, source from taptap.merchant_rules) r), '[]'::json) as s,
+              (select count(*)::int from taptap.categories) as n`,
+    )
+    return n === 0 ? defaultRules() : (s as MerchantRule[])
+  }
+
+  async usedCategoryIds(): Promise<string[]> {
+    const rows = await this.sql`
+      select category_id from taptap.transactions union select category_id from taptap.merchant_rules
+      union select category_id from taptap.ledger_entries`
+    return rows.map((r) => r.category_id as string)
+  }
+
+  // ── 구성원 ──
+  async loadMembers(): Promise<MemberRow[]> {
+    const [{ s }] = await this.sql.unsafe(
+      `with seed as (
+         insert into taptap.members (id, name, role, color, sort, active, must_change)
+         select id, name, role, color, sort, active, must_change
+         from jsonb_to_recordset($1::jsonb) as x(id text, name text, role text, color text, sort integer, active boolean, must_change boolean)
+         where not exists (select 1 from taptap.members)
+         returning id, name, role, color, sort, active, pin_hash, pin_set_at, must_change)
+       select coalesce(json_agg(m order by m.sort), '[]'::json) as s from (
+         select id, name, role, color, sort, active, pin_hash, to_char(pin_set_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as pin_set_at, must_change from taptap.members
+         union all
+         select id, name, role, color, sort, active, pin_hash, null, must_change from seed) m`,
+      [this.json(DEFAULT_MEMBERS)],
+    )
+    return s as MemberRow[]
+  }
+
+  async saveMembers(rows: MemberRow[]): Promise<void> {
+    await this.sql.unsafe(
+      `insert into taptap.members (id, name, role, color, sort, active, pin_hash, pin_set_at, must_change)
+       select * from jsonb_to_recordset($1::jsonb) as x(id text, name text, role text, color text, sort integer, active boolean, pin_hash text, pin_set_at timestamptz, must_change boolean)
+       on conflict (id) do update set name = excluded.name, role = excluded.role, color = excluded.color, sort = excluded.sort,
+         active = excluded.active, pin_hash = excluded.pin_hash, pin_set_at = excluded.pin_set_at, must_change = excluded.must_change`,
+      [this.json(rows)],
+    )
+  }
+
+  // ── 개인 가계부 ──
+  async listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]> {
+    const [{ s }] = await this.sql.unsafe(
+      `select coalesce(json_agg(e order by e.date desc, e.created_at desc), '[]'::json) as s from (
+         select id, member_id, date::text as date, amount, category_id, memo,
+           to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
+           to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at
+         from taptap.ledger_entries
+         where member_id = $1::text and ($2::date is null or date >= $2::date) and ($3::date is null or date <= $3::date)) e`,
+      [memberId, range.from ?? null, range.to ?? null],
+    )
+    return s as LedgerEntry[]
+  }
+
+  async saveLedger(e: LedgerEntry): Promise<void> {
+    await this.sql.unsafe(
+      `insert into taptap.ledger_entries (id, member_id, date, amount, category_id, memo, created_at, updated_at)
+       select * from jsonb_to_record($1::jsonb) as x(id text, member_id text, date date, amount integer, category_id text, memo text, created_at timestamptz, updated_at timestamptz)
+       on conflict (id) do update set date = excluded.date, amount = excluded.amount, category_id = excluded.category_id,
+         memo = excluded.memo, updated_at = excluded.updated_at
+       where taptap.ledger_entries.member_id = excluded.member_id`,
+      [this.json(e)],
+    )
+  }
+
+  async deleteLedger(memberId: string, id: string): Promise<boolean> {
+    const rows = await this.sql`delete from taptap.ledger_entries where id = ${id} and member_id = ${memberId} returning id`
+    return rows.length > 0
+  }
+
+  async ledgerTotals(range: DateRange): Promise<Record<string, number>> {
+    const [{ s }] = await this.sql.unsafe(
+      `select coalesce(json_object_agg(member_id, total), '{}'::json) as s from (
+         select member_id, sum(amount) as total from taptap.ledger_entries
+         where ($1::date is null or date >= $1::date) and ($2::date is null or date <= $2::date) group by member_id) t`,
+      [range.from ?? null, range.to ?? null],
+    )
+    return s as Record<string, number>
+  }
+
+  // ── 월 정산 ──
+  private settlementQuery(where: string) {
+    return `select coalesce(json_agg(x order by x.month desc), '[]'::json) as s from (
+      select st.month, st.memo, to_char(st.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at,
+        coalesce((select json_agg(i order by i.sort) from (
+          select id, section, section_label, member_id, name, amount, balance, note, sort, source
+          from taptap.settlement_items where month = st.month) i), '[]'::json) as items
+      from taptap.settlements st ${where}) x`
+  }
+
+  async listSettlements(limit: number): Promise<Settlement[]> {
+    const [{ s }] = await this.sql.unsafe(
+      this.settlementQuery('where st.month in (select month from taptap.settlements order by month desc limit $1::int)'),
+      [limit],
+    )
+    return s as Settlement[]
+  }
+
+  async getSettlement(month: string): Promise<Settlement | null> {
+    const [{ s }] = await this.sql.unsafe(this.settlementQuery('where st.month = $1::text'), [month])
+    return (s as Settlement[])[0] ?? null
+  }
+
+  async saveSettlement(st: Settlement): Promise<void> {
+    // 한 문장으로 원자적 교체: 정산 행 upsert → 기존 항목 삭제 → 새 항목 삽입
+    await this.sql.unsafe(
+      `with up as (
+         insert into taptap.settlements (month, memo, updated_at) values ($1::text, $2::text, $3::timestamptz)
+         on conflict (month) do update set memo = excluded.memo, updated_at = excluded.updated_at
+         returning month),
+       del as (delete from taptap.settlement_items where month = $1::text returning 1)
+       insert into taptap.settlement_items (id, month, section, section_label, member_id, name, amount, balance, note, sort, source)
+       select x.id, (select month from up), x.section, x.section_label, x.member_id, x.name, x.amount, x.balance, x.note, x.sort, x.source
+       from jsonb_to_recordset($4::jsonb) as x(id text, section text, section_label text, member_id text, name text, amount bigint, balance bigint, note text, sort integer, source text)`,
+      [st.month, st.memo, st.updated_at, this.json(st.items)],
+    )
+  }
+
+  async deleteSettlement(month: string): Promise<void> {
+    await this.sql`delete from taptap.settlements where month = ${month}`
+  }
+
+  // ── 설정 ──
+  async getSetting<T>(key: string): Promise<T | null> {
+    const rows = await this.sql`select value from taptap.settings where key = ${key}`
+    return (rows[0]?.value as T) ?? null
+  }
+
+  async setSetting(key: string, value: unknown): Promise<void> {
+    await this.sql.unsafe(
+      `insert into taptap.settings (key, value, updated_at) values ($1::text, $2::jsonb, now())
+       on conflict (key) do update set value = excluded.value, updated_at = now()`,
+      [key, this.json(value)],
+    )
   }
 
   async loadForImport(txKeys: string[], fileHash: string): Promise<ImportContext> {

@@ -38,6 +38,8 @@ export interface Transaction extends ParsedTx {
   source_import_id: string
   created_at: string
   updated_at: string
+  /** 사용한 구성원 (없으면 공동) */
+  member_id: string | null
 }
 
 export interface Category {
@@ -102,4 +104,56 @@ export interface Store {
   categories: Category[]
   rules: MerchantRule[]
   imports: ImportReport[]
+}
+
+/** 가족 구성원 (화면·API 공개용 — 번호 해시 제외) */
+export interface Member {
+  id: string
+  name: string
+  role: string
+  color: string
+  sort: number
+  active: boolean
+  has_pin: boolean
+  must_change: boolean
+}
+
+/** 저장용 구성원 (번호 해시 포함, 서버 밖으로 내보내지 않음) */
+export interface MemberRow extends Omit<Member, 'has_pin'> {
+  pin_hash: string | null
+  pin_set_at: string | null
+}
+
+export interface LedgerEntry {
+  id: string
+  member_id: string
+  date: string // YYYY-MM-DD
+  amount: number // 원, 양수
+  category_id: string
+  memo: string
+  created_at: string
+  updated_at: string
+}
+
+export type SettlementSection = 'income' | 'loan' | 'saving' | 'common' | 'member' | 'other' | 'balance'
+export type SettlementSource = 'manual' | 'text' | 'card' | 'ledger'
+
+export interface SettlementItem {
+  id: string
+  section: SettlementSection
+  section_label: string
+  member_id: string | null
+  name: string
+  amount: number
+  balance: number | null
+  note: string
+  sort: number
+  source: SettlementSource
+}
+
+export interface Settlement {
+  month: string // YYYY-MM
+  memo: string
+  items: SettlementItem[]
+  updated_at: string
 }

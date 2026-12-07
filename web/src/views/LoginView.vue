@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import PinForm from '@/components/PinForm.vue'
+import { APP_NAME } from '@/brand'
 import { useSession } from '@/stores/session'
 
 declare global {
@@ -78,8 +79,8 @@ async function submit(pass: string) {
 <template>
   <div class="wrap">
     <div class="card box">
-      <div class="brand"><img src="/favicon.svg" alt="" width="40" height="40" /><h1>삼성 탭탭</h1></div>
-      <p class="muted small">우리 가족 카드 가계부입니다. 입장 번호를 입력해 주세요.</p>
+      <div class="brand"><img src="/favicon.svg" alt="" width="40" height="40" /><h1>{{ APP_NAME }}</h1></div>
+      <p class="muted small">우리 가족 카드·가계부입니다. 입장 번호를 입력해 주세요.</p>
       <PinForm label="입장 번호" submit-label="입장하기" :busy="busy" :error="error" @submit="submit">
         <div ref="box" class="ts" />
       </PinForm>

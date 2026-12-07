@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { Category, ImportReport, MerchantRule, Store, Transaction } from '../../core/src/types'
+import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, Settlement, Store, Transaction } from '../../core/src/types'
+import { DEFAULT_MEMBERS } from '../../core/src/family'
 import { DEFAULT_CATEGORIES, defaultRules } from '../../core/src/categorize'
 import { transactionsToCsv } from '../../core/src/csv'
 
@@ -12,7 +13,18 @@ export interface Commit {
   importReport?: ImportReport
 }
 
-export type AttemptKind = 'entry' | 'manage'
+export type AttemptKind = 'entry' | 'manage' | 'member'
+
+export interface DateRange {
+  from?: string
+  to?: string
+}
+
+export interface TxFilter extends DateRange {
+  ids?: string[]
+  merchantNorm?: string
+  memberId?: string
+}
 
 /** 가져오기 1건에 필요한 최소 데이터 */
 export interface ImportContext {
@@ -27,7 +39,12 @@ export interface ImportCommit {
 }
 
 export interface Repo {
-  load(): Promise<Store>
+  /** range 를 주면 그 기간 거래만 (화면 기본은 최근 1년) */
+  load(range?: DateRange): Promise<Store>
+  loadTransactions(f: TxFilter): Promise<Transaction[]>
+  loadCategories(): Promise<Category[]>
+  loadRules(): Promise<MerchantRule[]>
+  usedCategoryIds(): Promise<string[]>
   commit(c: Commit): Promise<void>
   /** 가져오기용 조회 (DB 왕복 1회) */
   loadForImport(txKeys: string[], fileHash: string): Promise<ImportContext>
@@ -35,6 +52,37 @@ export interface Repo {
   commitImport(c: ImportCommit): Promise<void>
   failures(kind: AttemptKind, ip: string, sinceIso: string): Promise<{ ip: number; total: number }>
   recordAttempt(kind: AttemptKind, ip: string, ok: boolean): Promise<void>
+
+  // 구성원 (처음 조회 시 기본 구성원 생성)
+  loadMembers(): Promise<MemberRow[]>
+  saveMembers(rows: MemberRow[]): Promise<void>
+  // 개인 가계부
+  listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]>
+  saveLedger(e: LedgerEntry): Promise<void>
+  deleteLedger(memberId: string, id: string): Promise<boolean>
+  /** 기간 내 구성원별 직접 입력 합계 */
+  ledgerTotals(range: DateRange): Promise<Record<string, number>>
+  // 월 정산
+  listSettlements(limit: number): Promise<Settlement[]>
+  getSettlement(month: string): Promise<Settlement | null>
+  saveSettlement(s: Settlement): Promise<void>
+  deleteSettlement(month: string): Promise<void>
+  // 설정
+  getSetting<T>(key: string): Promise<T | null>
+  setSetting(key: string, value: unknown): Promise<void>
+}
+
+/** 거래 필터 (파일 저장소·테스트용) */
+export function filterTx(txs: Transaction[], f: TxFilter): Transaction[] {
+  const ids = f.ids ? new Set(f.ids) : null
+  return txs.filter(
+    (t) =>
+      (!f.from || t.approved_date >= f.from) &&
+      (!f.to || t.approved_date <= f.to) &&
+      (!ids || ids.has(t.id)) &&
+      (!f.merchantNorm || t.merchant_norm === f.merchantNorm) &&
+      (!f.memberId || t.member_id === f.memberId),
+  )
 }
 
 /** 커밋 내용을 저장소 객체에 반영 (파일 저장소용, 테스트 대상) */
@@ -64,6 +112,10 @@ const FILES = {
   categories: 'categories.json',
   rules: 'merchant_rules.json',
   imports: 'imports.json',
+  members: 'members.json',
+  ledger: 'ledger_entries.json',
+  settlements: 'settlements.json',
+  settings: 'settings.json',
 } as const
 
 async function readJson<T>(file: string, fallback: T): Promise<T> {
@@ -93,19 +145,138 @@ export class FileRepo implements Repo {
     return path.join(this.dir, name)
   }
 
-  async load(): Promise<Store> {
-    const [transactions, categories, rules, imports] = await Promise.all([
+  async load(range: DateRange = {}): Promise<Store> {
+    const [all, categories, rules, imports] = await Promise.all([
       readJson<Transaction[]>(this.p(FILES.transactions), []),
       readJson<Category[]>(this.p(FILES.categories), DEFAULT_CATEGORIES),
       readJson<MerchantRule[]>(this.p(FILES.rules), defaultRules()),
       readJson<ImportReport[]>(this.p(FILES.imports), []),
     ])
+    // 예전 파일에는 member_id 가 없을 수 있음
+    const transactions = filterTx(all, range).map((t) => ({ ...t, member_id: t.member_id ?? null }))
     return { transactions, categories, rules, imports }
+  }
+
+  async loadTransactions(f: TxFilter): Promise<Transaction[]> {
+    return (await this.load()).transactions.filter((t) => filterTx([t], f).length > 0)
+  }
+
+  async loadCategories(): Promise<Category[]> {
+    return readJson<Category[]>(this.p(FILES.categories), DEFAULT_CATEGORIES)
+  }
+
+  async loadRules(): Promise<MerchantRule[]> {
+    return readJson<MerchantRule[]>(this.p(FILES.rules), defaultRules())
+  }
+
+  async usedCategoryIds(): Promise<string[]> {
+    const s = await this.load()
+    const ledger = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+    return [...new Set([...s.transactions.map((t) => t.category_id), ...s.rules.map((r) => r.category_id), ...ledger.map((e) => e.category_id)])]
+  }
+
+  /** 파일 쓰기를 한 줄로 세워 동시 요청에도 내용이 섞이지 않게 함 */
+  private write(fn: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(fn)
+    this.queue = run.catch(() => undefined)
+    return run
+  }
+
+  private async putJson(name: string, data: unknown) {
+    await fs.mkdir(this.dir, { recursive: true })
+    await writeAtomic(this.p(name), JSON.stringify(data, null, 2))
+  }
+
+  async loadMembers(): Promise<MemberRow[]> {
+    const rows = await readJson<MemberRow[] | null>(this.p(FILES.members), null)
+    if (rows) return rows.sort((a, b) => a.sort - b.sort)
+    await this.write(() => this.putJson(FILES.members, DEFAULT_MEMBERS))
+    return DEFAULT_MEMBERS.map((m) => ({ ...m }))
+  }
+
+  saveMembers(rows: MemberRow[]): Promise<void> {
+    return this.write(async () => {
+      const cur = await readJson<MemberRow[]>(this.p(FILES.members), DEFAULT_MEMBERS)
+      const byId = new Map(cur.map((m) => [m.id, m]))
+      for (const r of rows) byId.set(r.id, r)
+      await this.putJson(FILES.members, [...byId.values()])
+    })
+  }
+
+  async listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]> {
+    const all = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+    return all
+      .filter((e) => e.member_id === memberId && (!range.from || e.date >= range.from) && (!range.to || e.date <= range.to))
+      .sort((a, b) => (a.date === b.date ? b.created_at.localeCompare(a.created_at) : b.date.localeCompare(a.date)))
+  }
+
+  saveLedger(e: LedgerEntry): Promise<void> {
+    return this.write(async () => {
+      const all = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+      const i = all.findIndex((x) => x.id === e.id)
+      if (i >= 0) all[i] = e
+      else all.push(e)
+      await this.putJson(FILES.ledger, all)
+    })
+  }
+
+  async deleteLedger(memberId: string, id: string): Promise<boolean> {
+    let found = false
+    await this.write(async () => {
+      const all = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+      const next = all.filter((x) => !(x.id === id && x.member_id === memberId))
+      found = next.length !== all.length
+      await this.putJson(FILES.ledger, next)
+    })
+    return found
+  }
+
+  async ledgerTotals(range: DateRange): Promise<Record<string, number>> {
+    const all = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+    const out: Record<string, number> = {}
+    for (const e of all) if ((!range.from || e.date >= range.from) && (!range.to || e.date <= range.to)) out[e.member_id] = (out[e.member_id] ?? 0) + e.amount
+    return out
+  }
+
+  async listSettlements(limit: number): Promise<Settlement[]> {
+    const all = await readJson<Settlement[]>(this.p(FILES.settlements), [])
+    return all.sort((a, b) => b.month.localeCompare(a.month)).slice(0, limit)
+  }
+
+  async getSettlement(month: string): Promise<Settlement | null> {
+    return (await readJson<Settlement[]>(this.p(FILES.settlements), [])).find((s) => s.month === month) ?? null
+  }
+
+  saveSettlement(st: Settlement): Promise<void> {
+    return this.write(async () => {
+      const all = (await readJson<Settlement[]>(this.p(FILES.settlements), [])).filter((s) => s.month !== st.month)
+      await this.putJson(FILES.settlements, [...all, st])
+    })
+  }
+
+  deleteSettlement(month: string): Promise<void> {
+    return this.write(async () => {
+      const all = await readJson<Settlement[]>(this.p(FILES.settlements), [])
+      await this.putJson(FILES.settlements, all.filter((s) => s.month !== month))
+    })
+  }
+
+  async getSetting<T>(key: string): Promise<T | null> {
+    const all = await readJson<Record<string, unknown>>(this.p(FILES.settings), {})
+    return (all[key] as T) ?? null
+  }
+
+  setSetting(key: string, value: unknown): Promise<void> {
+    return this.write(async () => {
+      const all = await readJson<Record<string, unknown>>(this.p(FILES.settings), {})
+      all[key] = value
+      await this.putJson(FILES.settings, all)
+    })
   }
 
   commit(c: Commit): Promise<void> {
     const run = this.queue.then(async () => {
-      const s = applyCommit(await this.load(), c)
+      const s = applyCommit(await this.load({}), c)
       await fs.mkdir(this.dir, { recursive: true })
       await writeAtomic(this.p(FILES.transactions), JSON.stringify(s.transactions, null, 2))
       await writeAtomic(this.p(FILES.transactionsCsv), transactionsToCsv(s.transactions))

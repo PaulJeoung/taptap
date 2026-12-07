@@ -79,6 +79,7 @@ export function mergeTransactions(existing: Transaction[], incoming: ParsedTx[],
         source_import_id: ctx.importId,
         created_at: ctx.now,
         updated_at: ctx.now,
+        member_id: null,
       }
       byKey.set(inc.tx_key, list.length)
       list.push(tx)

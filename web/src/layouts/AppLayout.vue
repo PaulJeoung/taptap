@@ -5,6 +5,7 @@ import Button from 'primevue/button'
 import Drawer from 'primevue/drawer'
 import Message from 'primevue/message'
 import { MENU } from '@/router'
+import { APP_NAME } from '@/brand'
 import { useIsDesktop } from '@/composables/useBreakpoint'
 import { useData } from '@/stores/data'
 import { useSession } from '@/stores/session'
@@ -30,7 +31,7 @@ const lastImport = computed(() => data.imports[0]?.imported_at?.slice(0, 10))
 <template>
   <div v-if="isDesktop" class="desk">
     <aside class="side">
-      <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22" /> 삼성 탭탭</div>
+      <div class="brand"><img src="/favicon.svg" alt="" width="22" height="22" /> {{ APP_NAME }}</div>
       <nav>
         <RouterLink v-for="m in MENU" :key="m.path" :to="m.path" class="nav" :class="{ on: route.path === m.path }">
           <i :class="m.icon" /> {{ m.name }}<i v-if="m.admin" class="pi lock" :class="session.admin ? 'pi-lock-open' : 'pi-lock'" />
@@ -66,10 +67,10 @@ const lastImport = computed(() => data.imports[0]?.imported_at?.slice(0, 10))
     <nav class="tabbar">
       <RouterLink v-for="m in MENU.filter((x) => x.mobileTab)" :key="m.path" :to="m.path" class="tab" :class="{ on: route.path === m.path }">
         <i :class="m.icon" />
-        <span>{{ m.name.replace(' 가계부', '') }}</span>
+        <span>{{ ('short' in m && m.short) || m.name }}</span>
       </RouterLink>
     </nav>
-    <Drawer v-model:visible="drawer" header="삼성 탭탭">
+    <Drawer v-model:visible="drawer" :header="APP_NAME">
       <RouterLink v-for="m in MENU" :key="m.path" :to="m.path" class="nav" :class="{ on: route.path === m.path }" @click="drawer = false">
         <i :class="m.icon" /> {{ m.name }}<i v-if="m.admin" class="pi lock" :class="session.admin ? 'pi-lock-open' : 'pi-lock'" />
       </RouterLink>
