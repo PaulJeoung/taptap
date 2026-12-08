@@ -1,4 +1,5 @@
-import type { Category, ImportReport, LedgerEntry, Member, MerchantRule, Settlement, SettlementItem, Store, Transaction } from '@core/types'
+import type { Category, ImportReport, LedgerEntry, Member, MerchantRule, PaymentSource, Settlement, SettlementItem, Store, Transaction } from '@core/types'
+import type { ImportProfile } from '@core/profiles'
 import type { ParsedSettlement } from '@core/family'
 
 export class ApiError extends Error {
@@ -34,7 +35,51 @@ const json = (method: string, data: unknown): RequestInit => ({
   body: JSON.stringify(data),
 })
 
-export type ImportResult = ImportReport | { file_name: string; error: string }
+export type ImportResult = (ImportReport & { profile_name?: string; format?: string }) | { file_name: string; error: string; unknown?: boolean; needSource?: boolean }
+
+/** 미리보기 결과 (저장 안 함) */
+export interface ImportPreview {
+  file_name: string
+  format?: string
+  candidates?: { id: string; name: string; score: number }[]
+  profile_id?: string | null
+  profile_name?: string
+  doc_type?: string
+  unknown?: boolean
+  error?: string
+  sheets?: { name: string; rows: string[][] }[]
+  need_source?: boolean
+  new_sources?: string[]
+  source_ids?: string[]
+  count?: number
+  total?: number
+  period?: { from: string; to: string } | null
+  sample?: { date: string; time: string; merchant: string; amount: number; status: string }[]
+  errors?: string[]
+  error_count?: number
+  validation?: ImportReport['validation']
+  would?: { added: number; updated: number; unchanged: number }
+  duplicate_file?: boolean
+}
+
+export interface ManualTx {
+  date: string
+  amount: number
+  merchant: string
+  category_id: string
+  source_id: string
+  method?: string
+  member_id?: string | null
+  memo?: string
+}
+
+const fileForm = (file: File, profileId?: string | null, sourceId?: string | null) => {
+  const fd = new FormData()
+  fd.append('files', file, file.name)
+  if (profileId) fd.append('profileId', profileId)
+  if (sourceId) fd.append('sourceId', sourceId)
+  return fd
+}
 
 export interface TxPatch {
   category_id?: string
@@ -42,6 +87,11 @@ export interface TxPatch {
   tags?: string[]
   apply_to_merchant?: boolean
   member_id?: string | null
+  date?: string
+  amount?: number
+  merchant?: string
+  source_id?: string
+  method?: string
 }
 
 export type PublicMember = Member & { unlocked: boolean }
@@ -77,7 +127,7 @@ export const api = {
   memberLock: (id: string) => req<{ ok: true }>(`/api/members/${id}/lock`, json('POST', {})),
   memberResetPin: (id: string) => req<{ ok: true }>(`/api/members/${id}/reset-pin`, json('POST', {})),
   ledger: (id: string, from?: string) => req<LedgerData>(`/api/ledger/${id}${from ? `?from=${from}` : ''}`),
-  addLedger: (id: string, e: Pick<LedgerEntry, 'date' | 'amount' | 'category_id' | 'memo'>) => req<LedgerEntry>(`/api/ledger/${id}`, json('POST', e)),
+  addLedger: (id: string, e: Pick<LedgerEntry, 'date' | 'amount' | 'category_id' | 'memo'> & Partial<Pick<LedgerEntry, 'share_to_family' | 'source_id'>>) => req<LedgerEntry>(`/api/ledger/${id}`, json('POST', e)),
   editLedger: (id: string, entryId: string, e: Partial<LedgerEntry>) => req<LedgerEntry>(`/api/ledger/${id}/${encodeURIComponent(entryId)}`, json('PATCH', e)),
   deleteLedger: (id: string, entryId: string) => req<{ ok: true }>(`/api/ledger/${id}/${encodeURIComponent(entryId)}`, { method: 'DELETE' }),
   settlements: () => req<Settlement[]>('/api/settlements'),
@@ -89,6 +139,17 @@ export const api = {
   saveSettlementLayout: (columns: string[][] | null) => req<{ columns: string[][] | null }>('/api/settings/settlement-layout', json('PUT', { columns })),
   commonMapping: () => req<Record<string, string>>('/api/settings/common-mapping'),
   saveCommonMapping: (m: Record<string, string>) => req<Record<string, string>>('/api/settings/common-mapping', json('PUT', m)),
+  previewImport: (file: File, profileId?: string | null, sourceId?: string | null) =>
+    req<ImportPreview[]>('/api/import/preview', { method: 'POST', body: fileForm(file, profileId, sourceId) }).then((r) => r[0]),
+  importFile: (file: File, profileId?: string | null, sourceId?: string | null) =>
+    req<ImportResult[]>('/api/import', { method: 'POST', body: fileForm(file, profileId, sourceId) }).then((r) => r[0]),
+  importProfiles: () => req<ImportProfile[]>('/api/import/profiles'),
+  saveImportProfile: (m: Record<string, unknown>) => req<ImportProfile>('/api/import/profiles', json('POST', m)),
+  deleteImportProfile: (id: string) => req<{ ok: true }>(`/api/import/profiles/${id}`, { method: 'DELETE' }),
+  sources: () => req<PaymentSource[]>('/api/sources'),
+  saveSources: (s: Partial<PaymentSource>[]) => req<PaymentSource[]>('/api/sources', json('PUT', s)),
+  addTransaction: (t: ManualTx) => req<Transaction>('/api/transactions', json('POST', t)),
+  deleteTransaction: (id: string) => req<{ ok: true }>(`/api/transactions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   importFiles: (files: File[]) => {
     const fd = new FormData()
     files.forEach((f) => fd.append('files', f, f.name))

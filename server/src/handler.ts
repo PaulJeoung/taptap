@@ -1,8 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { Category, MerchantRule, Store, Transaction } from '../../core/src/types'
-import { readWorkbook } from '../../core/src/xlsx'
-import { applyImport, NoTransactionSheetError, prepareImport, reapplyRules, type PreparedImport } from '../../core/src/importer'
-import { isDbTimeout, isDbUnreachable } from './pgRepo'
+import { reapplyRules } from '../../core/src/importer'
+import { isDbUnreachable } from './pgRepo'
 import { categorize, matchKey, normalizeMerchant, sortRules, UNCATEGORIZED } from '../../core/src/categorize'
 import { transactionsToCsv } from '../../core/src/csv'
 import { COOKIE, cookieHeader, LOCK, parseCookies, safeEqual, signToken, TTL_SEC, verifyToken, type Role, type TurnstileVerifier } from './auth'
@@ -10,6 +9,7 @@ import type { AttemptKind, Repo } from './repo'
 import { SCHEMA_SQL } from './schemaSql'
 import { download, HttpError, isStr, isYmd, json, readBody } from './http'
 import { familyRoutes } from './familyRoutes'
+import { dataRoutes, validateManual } from './dataRoutes'
 import { publicMember } from '../../core/src/family'
 import { addDays } from '../../core/src/dateUtil'
 
@@ -22,28 +22,9 @@ export interface Deps {
   now?: () => Date
 }
 
-const MAX_UPLOAD = 6 * 1024 * 1024 // Netlify 함수 요청 한도
 
-/** Netlify 함수 제한(10초)보다 먼저 끊어서 502/504 대신 안내 메시지를 돌려주기 위한 시간 */
-export const DB_DEADLINE_MS = 8000
-
-class DeadlineError extends Error {
-  constructor() {
-    super('deadline')
-  }
-}
-
-export function withDeadline<T>(p: Promise<T>, ms = DB_DEADLINE_MS): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>
-  return Promise.race([
-    p,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new DeadlineError()), ms)
-    }),
-  ]).finally(() => clearTimeout(timer))
-}
-
-const isSlow = (e: unknown) => e instanceof DeadlineError || isDbTimeout(e)
+export { DB_DEADLINE_MS, withDeadline } from './slow'
+import { DB_DEADLINE_MS, isSlow, withDeadline } from './slow'
 
 /** 요청 1건의 DB 호출 전체가 마감 시간 안에 끝나도록 감싼 저장소 */
 function deadlineRepo(repo: Repo, budgetMs = DB_DEADLINE_MS): Repo {
@@ -214,14 +195,27 @@ export function createHandler(deps: Deps) {
     if (m === 'PATCH' && txMatch) {
       const s = require(req, 'viewer')
       const id = decodeURIComponent(txMatch[1])
-      const { category_id, memo, tags, apply_to_merchant, member_id } = await body(req)
+      const raw = await body(req)
+      const { category_id, memo, tags, apply_to_merchant, member_id } = raw
       if (apply_to_merchant && !s.admin) throw new HttpError(403, '가맹점 전체 적용(분류 규칙 변경)은 관리 번호가 필요합니다.')
       // 필요한 데이터만 조회 (전체 거래를 읽지 않음)
       const [cur] = await repo.loadTransactions({ ids: [id] })
       if (!cur) throw new HttpError(404, '거래를 찾을 수 없습니다.')
+      if (cur.origin === 'ledger') throw new HttpError(409, '개인 가계부에서 올라온 거래예요. 개인 가계부에서 수정해 주세요.')
       const store = category_id !== undefined ? { categories: await repo.loadCategories(), rules: apply_to_merchant ? await repo.loadRules() : [] } : null
       const now = nowDate().toISOString()
       let tx: Transaction = { ...cur, updated_at: now }
+      // 직접 추가·양식 거래는 날짜·금액·내용·결제수단도 수정 가능
+      if ((cur.origin === 'manual' || cur.origin === 'csv') && ['date', 'amount', 'merchant', 'source_id', 'method'].some((k) => raw[k] !== undefined)) {
+        const [categories, sources, members] = await Promise.all([repo.loadCategories(), repo.loadSources(), repo.loadMembers()])
+        const v = validateManual(
+          { date: cur.approved_date, amount: cur.amount, merchant: cur.merchant_raw, category_id: cur.category_id, source_id: cur.source_id, method: cur.method, member_id: cur.member_id, memo: cur.memo, ...raw },
+          categories.map((x) => x.id),
+          sources,
+          members.map((x) => x.id),
+        )
+        tx = { ...tx, approved_date: v.date, approved_at: `${v.date}T${cur.approved_time}+09:00`, amount: v.amount, merchant_raw: v.merchant, merchant_norm: v.merchant, source_id: v.source_id, method: v.method }
+      }
       if (memo !== undefined) {
         if (!isStr(memo, 500)) throw new HttpError(400, '메모는 500자 이하 문자열이어야 합니다.')
         tx.memo = memo
@@ -293,66 +287,6 @@ export function createHandler(deps: Deps) {
       return json({ recategorized: r.changed })
     }
 
-    if (m === 'POST' && p === '/api/import') {
-      require(req, 'admin')
-      const len = Number(req.headers.get('content-length') ?? 0)
-      if (len > MAX_UPLOAD) throw new HttpError(413, '파일이 너무 큽니다 (최대 6MB).')
-      let form: FormData
-      try {
-        form = await req.formData()
-      } catch {
-        throw new HttpError(400, '업로드 형식이 올바르지 않습니다.')
-      }
-      const files = form.getAll('files').filter((f): f is File => typeof f !== 'string')
-      if (files.length === 0) throw new HttpError(400, '업로드된 파일이 없습니다.')
-      if (files.length > 20) throw new HttpError(400, '한 번에 20개까지 올릴 수 있습니다.')
-      const results = []
-      for (const f of files) {
-        if (!/\.xlsx?$/i.test(f.name)) {
-          results.push({ file_name: f.name, error: '엑셀(.xlsx, .xls) 파일만 가져올 수 있습니다.' })
-          continue
-        }
-        const buf = new Uint8Array(await f.arrayBuffer())
-        const hash = createHash('sha256').update(buf).digest('hex')
-        // 1) 엑셀 해석 (DB 사용 안 함)
-        let prep: PreparedImport
-        try {
-          prep = prepareImport(readWorkbook(buf))
-        } catch (e) {
-          const msg = e instanceof NoTransactionSheetError ? e.message : '엑셀을 읽지 못했습니다. 삼성카드에서 받은 원본 파일인지 확인해 주세요.'
-          if (!(e instanceof NoTransactionSheetError)) console.error(e)
-          results.push({ file_name: f.name, error: msg })
-          continue
-        }
-        // 2) 필요한 데이터만 조회(왕복 1회) → 병합 → 저장(왕복 1회)
-        try {
-          const now = nowDate().toISOString()
-          const ctx = await repo.loadForImport(prep.parsed.map((t) => t.tx_key), hash)
-          const r = applyImport(prep, ctx.store, {
-            importId: `imp_${randomUUID()}`,
-            fileName: f.name,
-            fileHash: hash,
-            now,
-            newId: () => `tx_${randomUUID()}`,
-            duplicateFile: ctx.duplicateFile,
-          })
-          await repo.commitImport({
-            report: r.report,
-            upserts: changedSince(r.store, now),
-            raw: r.report.duplicate_file ? undefined : { hash, fileName: f.name, content: buf },
-          })
-          results.push(r.report)
-        } catch (e) {
-          console.error(e)
-          results.push({
-            file_name: f.name,
-            error: isSlow(e) ? 'DB 응답이 늦어 저장하지 못했습니다. 잠시 후 이 파일만 다시 올려 주세요.' : '저장 중 오류가 발생했습니다.',
-          })
-        }
-      }
-      return json(results)
-    }
-
     const exp = p.match(/^\/api\/export\/([^/]+)$/)
     if (m === 'GET' && exp) {
       require(req, 'admin')
@@ -367,11 +301,15 @@ export function createHandler(deps: Deps) {
         'imports.json': () => JSON.stringify(s.imports, null, 2),
         'members.json': () => JSON.stringify(members.map(publicMember), null, 2),
         'settlements.json': () => JSON.stringify(settlements, null, 2),
+        'payment_sources.json': () => JSON.stringify(s.sources ?? [], null, 2),
       }
       const make = files[name]
       if (!make) throw new HttpError(404, '알 수 없는 내보내기 파일입니다.')
       return download(make(), name, name.endsWith('.csv') ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8')
     }
+
+    const data = await dataRoutes({ repo, req, path: p, method: m, session: session(req), now: nowDate })
+    if (data) return data
 
     const fam = await familyRoutes({
       repo,

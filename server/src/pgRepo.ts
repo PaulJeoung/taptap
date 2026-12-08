@@ -1,5 +1,6 @@
 import postgres from 'postgres'
-import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, Settlement, Store, Transaction } from '../../core/src/types'
+import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, PaymentSource, Settlement, Store, Transaction } from '../../core/src/types'
+import { DEFAULT_SOURCES } from '../../core/src/institutions'
 import { DEFAULT_MEMBERS } from '../../core/src/family'
 import { DEFAULT_CATEGORIES, defaultRules } from '../../core/src/categorize'
 import type { AttemptKind, Commit, DateRange, ImportCommit, ImportContext, Repo, TxFilter } from './repo'
@@ -23,16 +24,18 @@ const TX_SELECT = `
   merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw,
   points_used, settle_date::text as settle_date, category_id, category_source, memo, tags, region, source_import_id,
   to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
-  to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at, member_id`
+  to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at, member_id,
+  source_id, method, origin, ledger_entry_id`
 
 const TX_RECORD = `
   id text, tx_key text, card_last4 text, member_type text, approved_at text, approved_date date, approved_time text,
   merchant_raw text, merchant_norm text, amount integer, installment_type text, installment_months integer,
   approval_no text, status text, cancel_raw text, points_used integer, settle_date date, category_id text,
-  category_source text, memo text, tags jsonb, region text, source_import_id text, created_at timestamptz, updated_at timestamptz, member_id text`
+  category_source text, memo text, tags jsonb, region text, source_import_id text, created_at timestamptz, updated_at timestamptz, member_id text,
+  source_id text, method text, origin text, ledger_entry_id text`
 
 const TX_COLS =
-  'id, tx_key, card_last4, member_type, approved_at, approved_date, approved_time, merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw, points_used, settle_date, category_id, category_source, memo, tags, region, source_import_id, created_at, updated_at, member_id'
+  'id, tx_key, card_last4, member_type, approved_at, approved_date, approved_time, merchant_raw, merchant_norm, amount, installment_type, installment_months, approval_no, status, cancel_raw, points_used, settle_date, category_id, category_source, memo, tags, region, source_import_id, created_at, updated_at, member_id, source_id, method, origin, ledger_entry_id'
 
 const TX_UPDATE = TX_COLS.split(', ')
   .filter((c) => c !== 'id' && c !== 'tx_key' && c !== 'created_at')
@@ -58,6 +61,10 @@ const SEED_CTES = (catParam: string, ruleParam: string) => `
     where not exists (select 1 from taptap.categories)
     on conflict (id) do nothing
     returning 1)`
+
+const SOURCE_COLS = 'id, kind, institution, name, last4, member_id, active, sort'
+const SOURCE_RECORD = 'id text, kind text, institution text, name text, last4 text, member_id text, active boolean, sort integer'
+const withDefaultSources = (rows: PaymentSource[]) => [...DEFAULT_SOURCES.filter((d) => !rows.some((r) => r.id === d.id)), ...rows]
 
 /** JSON 으로 만든 저장소 → 기본값 보정 */
 function toStore(s: { transactions: Transaction[]; categories: Category[]; rules: MerchantRule[]; imports?: ImportReport[] }): Store {
@@ -107,11 +114,12 @@ export class PgRepo implements Repo {
                           where ($1::date is null or approved_date >= $1::date) and ($2::date is null or approved_date <= $2::date)) t), '[]'::json),
         'categories',   coalesce((select json_agg(c order by c.sort) from (select id, name, color, icon, budget, sort from taptap.categories) c), '[]'::json),
         'rules',        coalesce((select json_agg(r) from (select id, pattern, match, category_id, priority, source from taptap.merchant_rules) r), '[]'::json),
-        'imports',      coalesce((select json_agg(i.report order by i.imported_at desc) from (select report, imported_at from taptap.imports order by imported_at desc limit 200) i), '[]'::json)
+        'imports',      coalesce((select json_agg(i.report order by i.imported_at desc) from (select report, imported_at from taptap.imports order by imported_at desc limit 200) i), '[]'::json),
+        'sources',      coalesce((select json_agg(x order by x.sort, x.name) from (select ${SOURCE_COLS} from taptap.payment_sources) x), '[]'::json)
       ) as s`,
       [range.from ?? null, range.to ?? null],
     )
-    return toStore(s)
+    return { ...toStore(s), sources: withDefaultSources(s.sources) }
   }
 
   async loadTransactions(f: TxFilter): Promise<Transaction[]> {
@@ -181,7 +189,7 @@ export class PgRepo implements Repo {
   async listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]> {
     const [{ s }] = await this.sql.unsafe(
       `select coalesce(json_agg(e order by e.date desc, e.created_at desc), '[]'::json) as s from (
-         select id, member_id, date::text as date, amount, category_id, memo,
+         select id, member_id, date::text as date, amount, category_id, memo, share_to_family, coalesce(source_id, 'src_cash') as source_id,
            to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
            to_char(updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as updated_at
          from taptap.ledger_entries
@@ -193,10 +201,10 @@ export class PgRepo implements Repo {
 
   async saveLedger(e: LedgerEntry): Promise<void> {
     await this.sql.unsafe(
-      `insert into taptap.ledger_entries (id, member_id, date, amount, category_id, memo, created_at, updated_at)
-       select * from jsonb_to_record($1::jsonb) as x(id text, member_id text, date date, amount integer, category_id text, memo text, created_at timestamptz, updated_at timestamptz)
+      `insert into taptap.ledger_entries (id, member_id, date, amount, category_id, memo, created_at, updated_at, share_to_family, source_id)
+       select * from jsonb_to_record($1::jsonb) as x(id text, member_id text, date date, amount integer, category_id text, memo text, created_at timestamptz, updated_at timestamptz, share_to_family boolean, source_id text)
        on conflict (id) do update set date = excluded.date, amount = excluded.amount, category_id = excluded.category_id,
-         memo = excluded.memo, updated_at = excluded.updated_at
+         memo = excluded.memo, updated_at = excluded.updated_at, share_to_family = excluded.share_to_family, source_id = excluded.source_id
        where taptap.ledger_entries.member_id = excluded.member_id`,
       [this.json(e)],
     )
@@ -300,6 +308,11 @@ export class PgRepo implements Repo {
           select ${TX_COLS} from jsonb_to_recordset($4::jsonb) as x(${TX_RECORD})
           on conflict (tx_key) do update set ${TX_UPDATE}
           returning 1),
+        src as (
+          insert into taptap.payment_sources (${SOURCE_COLS})
+          select * from jsonb_to_recordset($8::jsonb) as x(${SOURCE_RECORD})
+          on conflict (id) do nothing
+          returning 1),
         raw as (
           insert into taptap.raw_files (file_hash, file_name, content)
           select $5::text, $6::text, $7::bytea where $5::text is not null
@@ -314,6 +327,7 @@ export class PgRepo implements Repo {
         c.raw?.hash ?? null,
         c.raw?.fileName ?? null,
         c.raw ? Buffer.from(c.raw.content) : null,
+        this.json(c.sources ?? []),
       ],
     )
   }
@@ -359,6 +373,27 @@ export class PgRepo implements Repo {
         )
       }
     })
+  }
+
+  // ── 결제수단 ──
+  async loadSources(): Promise<PaymentSource[]> {
+    const [{ s }] = await this.sql.unsafe(`select coalesce(json_agg(x order by x.sort, x.name), '[]'::json) as s from (select ${SOURCE_COLS} from taptap.payment_sources) x`)
+    return withDefaultSources(s as PaymentSource[])
+  }
+
+  async saveSources(rows: PaymentSource[]): Promise<void> {
+    await this.sql.unsafe(
+      `insert into taptap.payment_sources (${SOURCE_COLS})
+       select * from jsonb_to_recordset($1::jsonb) as x(${SOURCE_RECORD})
+       on conflict (id) do update set kind = excluded.kind, institution = excluded.institution, name = excluded.name,
+         last4 = excluded.last4, member_id = excluded.member_id, active = excluded.active, sort = excluded.sort`,
+      [this.json(rows)],
+    )
+  }
+
+  async deleteTransactions(ids: string[]): Promise<void> {
+    if (!ids.length) return
+    await this.sql.unsafe(`delete from taptap.transactions where id in (select jsonb_array_elements_text($1::jsonb))`, [this.json(ids)])
   }
 
   async failures(kind: AttemptKind, ip: string, sinceIso: string) {

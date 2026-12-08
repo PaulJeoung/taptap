@@ -1,4 +1,4 @@
-import type { ImportReport, ParsedTx, Sheet, Store } from './types'
+import type { ImportReport, ParsedTx, Sheet, Store, Transaction } from './types'
 import { findSummary, findTransactionSheets } from './sheetDetect'
 import { parseTxSheet } from './parse'
 import { assignKeys, mergeTransactions } from './dedupe'
@@ -19,6 +19,8 @@ export interface ImportMeta {
   newId: () => string
   /** 저장소가 이력 전체를 주지 않을 때 같은 파일 여부를 직접 전달 */
   duplicateFile?: boolean
+  /** 새 거래에 결제수단 등을 붙이는 함수 (프로필 가져오기) */
+  decorate?: (inc: ParsedTx) => Partial<Transaction>
 }
 
 /** 1단계: 엑셀 시트 → 정규화된 거래 목록 (DB 조회 전에 중복키를 알기 위해 분리) */
@@ -62,6 +64,7 @@ export function applyImport(prep: PreparedImport, store: Store, meta: ImportMeta
     now: meta.now,
     newId: meta.newId,
     categorize: (m) => categorize(m, rules),
+    decorate: meta.decorate,
   })
 
   const actualTotal = parsed.reduce((s, t) => s + t.amount, 0)

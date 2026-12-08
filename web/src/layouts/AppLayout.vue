@@ -6,6 +6,7 @@ import Drawer from 'primevue/drawer'
 import Message from 'primevue/message'
 import { MENU } from '@/router'
 import { APP_NAME } from '@/brand'
+import SourceFilter from '@/components/SourceFilter.vue'
 import { useIsDesktop } from '@/composables/useBreakpoint'
 import { useData } from '@/stores/data'
 import { useSession } from '@/stores/session'
@@ -24,6 +25,8 @@ function toggleDark() {
   localStorage.setItem('theme', dark.value ? 'dark' : 'light')
 }
 
+/** 공통 필터를 보여줄 화면 */
+const showFilter = computed(() => ['/', '/transactions', '/calendar', '/analysis'].includes(route.path))
 const title = computed(() => MENU.find((m) => m.path === route.path)?.name ?? '')
 const lastImport = computed(() => data.imports[0]?.imported_at?.slice(0, 10))
 </script>
@@ -50,6 +53,7 @@ const lastImport = computed(() => data.imports[0]?.imported_at?.slice(0, 10))
     </aside>
     <main class="desk-main">
       <Message v-if="data.error" severity="error" :closable="false">서버에 연결하지 못했습니다: {{ data.error }}</Message>
+      <SourceFilter v-if="showFilter" />
       <slot />
     </main>
   </div>
@@ -62,6 +66,7 @@ const lastImport = computed(() => data.imports[0]?.imported_at?.slice(0, 10))
     </header>
     <main class="mob-main">
       <Message v-if="data.error" severity="error" :closable="false">서버에 연결하지 못했습니다: {{ data.error }}</Message>
+      <SourceFilter v-if="showFilter" />
       <slot />
     </main>
     <nav class="tabbar">

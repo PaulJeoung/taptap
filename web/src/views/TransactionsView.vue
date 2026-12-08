@@ -17,6 +17,7 @@ import { useIsDesktop } from '@/composables/useBreakpoint'
 import CategoryTag from '@/components/CategoryTag.vue'
 import TxTimeline from '@/components/TxTimeline.vue'
 import TxEditDialog from '@/components/TxEditDialog.vue'
+import ManualTxDialog from '@/components/ManualTxDialog.vue'
 import { num, won } from '@/utils/format'
 
 const data = useData()
@@ -26,6 +27,7 @@ const cats = ref<string[]>([])
 const dates = ref<Date[] | null>(null)
 const showCancelled = ref(false)
 const editing = ref<Transaction | null>(null)
+const adding = ref(false)
 
 watch(dates, (d) => d?.[0] && data.ensureFrom(ymd(d[0])))
 
@@ -71,7 +73,10 @@ function downloadCsv() {
         <h1 v-if="isDesktop">거래내역</h1>
         <span class="muted small">{{ filtered.length }}건 · 합계 {{ won(total) }}</span>
       </div>
-      <Button v-if="isDesktop" label="현재 목록 CSV" icon="pi pi-download" severity="secondary" size="small" @click="downloadCsv" />
+      <div class="row">
+        <Button label="직접 추가" icon="pi pi-plus" size="small" @click="adding = true" />
+        <Button v-if="isDesktop" label="현재 목록 CSV" icon="pi pi-download" severity="secondary" size="small" @click="downloadCsv" />
+      </div>
     </div>
 
     <div class="card filters">
@@ -115,6 +120,12 @@ function downloadCsv() {
         <Column field="amount" header="금액" sortable style="width: 120px">
           <template #body="{ data: t }"><div class="right num">{{ num(t.amount) }}</div></template>
         </Column>
+        <Column header="결제수단" style="width: 130px">
+          <template #body="{ data: t }">
+            <span class="small muted">{{ data.source(t.source_id)?.name ?? '-' }}</span>
+            <i v-if="t.origin === 'ledger'" class="pi pi-user small muted" style="margin-left: 4px" title="개인 가계부에서 올라온 거래" />
+          </template>
+        </Column>
         <Column header="할부" style="width: 80px">
           <template #body="{ data: t }"><span class="muted small">{{ t.installment_months > 1 ? `${t.installment_months}개월` : '일시불' }}</span></template>
         </Column>
@@ -128,6 +139,7 @@ function downloadCsv() {
     </div>
 
     <TxEditDialog :tx="editing" @close="editing = null" />
+    <ManualTxDialog :visible="adding" @close="adding = false" />
   </div>
 </template>
 

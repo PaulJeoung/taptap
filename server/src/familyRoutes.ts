@@ -11,6 +11,8 @@ import {
 } from '../../core/src/family'
 import { cookieHeader, hashPin, memberCookie, MEMBER_TTL_SEC, parseCookies, safeEqual, signMemberToken, verifyMemberToken, verifyPin } from './auth'
 import { HttpError, isMonth, isStr, isYmd, json, readBody } from './http'
+import { ledgerToTransaction, ledgerTxId } from '../../core/src/ledgerLink'
+import { CASH_SOURCE_ID } from '../../core/src/institutions'
 import type { Repo } from './repo'
 
 export interface FamilyCtx {
@@ -73,14 +75,17 @@ function memberCookieHeader(c: FamilyCtx, m: MemberRow): string {
   return cookieHeader(memberCookie(m.id), signMemberToken(m.id, pinVersion(m)!, c.sessionSecret, c.nowSec()), MEMBER_TTL_SEC, c.secure)
 }
 
-function validateEntry(b: Record<string, unknown>, categoryIds: Set<string>) {
+function validateEntry(b: Record<string, unknown>, categoryIds: Set<string>, sourceIds: Set<string>) {
   if (!isYmd(b.date)) throw new HttpError(400, '날짜가 올바르지 않습니다.')
   const amount = Number(b.amount)
   if (!Number.isInteger(amount) || amount <= 0 || amount > 1_000_000_000) throw new HttpError(400, '금액은 1원 이상 정수로 입력해 주세요.')
   if (!isStr(b.category_id, 40) || !categoryIds.has(b.category_id)) throw new HttpError(400, '분류를 선택해 주세요.')
   const memo = b.memo ?? ''
   if (!isStr(memo, 200)) throw new HttpError(400, '메모는 200자 이하로 입력해 주세요.')
-  return { date: b.date, amount, category_id: b.category_id, memo: memo.trim() }
+  const share = b.share_to_family === undefined ? true : b.share_to_family === true
+  const source = b.source_id === undefined || b.source_id === null || b.source_id === '' ? CASH_SOURCE_ID : String(b.source_id)
+  if (!sourceIds.has(source)) throw new HttpError(400, '없는 결제수단입니다.')
+  return { date: b.date, amount, category_id: b.category_id, memo: memo.trim(), share_to_family: share, source_id: source }
 }
 
 function validateItems(raw: unknown, memberIds: Set<string>): SettlementItem[] {
@@ -207,16 +212,27 @@ export async function familyRoutes(c: FamilyCtx): Promise<Response | null> {
       const to = url.searchParams.get('to') ?? undefined
       if ((from && !isYmd(from)) || (to && !isYmd(to))) throw new HttpError(400, '기간 형식이 올바르지 않습니다.')
       const [entries, cards] = await Promise.all([repo.listLedger(mem.id, { from, to }), repo.loadTransactions({ memberId: mem.id, from, to })])
-      return json({ member: publicMember(mem), entries, cards: cards.filter((t) => t.status === 'approved') })
+      // 개인 가계부에서 올라간 거래는 기록과 같은 것이라 "카드" 목록에서 제외 (중복 표시 방지)
+      return json({ member: publicMember(mem), entries, cards: cards.filter((t) => t.status === 'approved' && t.origin !== 'ledger') })
     }
 
-    const categoryIds = new Set((await repo.loadCategories()).map((x) => x.id))
+    const [categories, sources] = await Promise.all([repo.loadCategories(), repo.loadSources()])
+    const categoryIds = new Set(categories.map((x) => x.id))
+    const sourceIds = new Set(sources.map((x) => x.id))
+    const catName = (id: string) => categories.find((x) => x.id === id)?.name ?? id
     const nowIso = c.now().toISOString()
 
+    /** 기록 ↔ 가족 거래내역 동기화: 포함이면 거래 저장, 아니면 연결 거래 삭제 */
+    const syncFamily = async (e: LedgerEntry) => {
+      if (e.share_to_family) await repo.commit({ upsertTransactions: [ledgerToTransaction(e, catName(e.category_id))] })
+      else await repo.deleteTransactions([ledgerTxId(e.id)])
+    }
+
     if (m === 'POST' && !entryId) {
-      const v = validateEntry(await readBody(c.req), categoryIds)
+      const v = validateEntry(await readBody(c.req), categoryIds, sourceIds)
       const e: LedgerEntry = { id: `le_${randomUUID()}`, member_id: mem.id, ...v, created_at: nowIso, updated_at: nowIso }
       await repo.saveLedger(e)
+      await syncFamily(e)
       return json(e, 201)
     }
 
@@ -224,13 +240,15 @@ export async function familyRoutes(c: FamilyCtx): Promise<Response | null> {
       const id = decodeURIComponent(entryId)
       if (m === 'DELETE') {
         if (!(await repo.deleteLedger(mem.id, id))) throw new HttpError(404, '내역을 찾을 수 없습니다.')
+        await repo.deleteTransactions([ledgerTxId(id)])
         return json({ ok: true })
       }
       const existing = (await repo.listLedger(mem.id, {})).find((x) => x.id === id)
       if (!existing) throw new HttpError(404, '내역을 찾을 수 없습니다.')
-      const v = validateEntry({ ...existing, ...(await readBody(c.req)) }, categoryIds)
+      const v = validateEntry({ ...existing, ...(await readBody(c.req)) }, categoryIds, sourceIds)
       const e: LedgerEntry = { ...existing, ...v, updated_at: nowIso }
       await repo.saveLedger(e)
+      await syncFamily(e)
       return json(e)
     }
   }
@@ -307,7 +325,8 @@ export async function familyRoutes(c: FamilyCtx): Promise<Response | null> {
       ])
       const mapping = { ...DEFAULT_COMMON_MAPPING, ...(saved ?? {}) }
       const cardByMember: Record<string, number> = {}
-      for (const t of txs) if (t.status === 'approved' && t.member_id) cardByMember[t.member_id] = (cardByMember[t.member_id] ?? 0) + t.amount
+      // 개인 가계부에서 올라간 거래는 가계부 합계에 이미 포함 → 여기서 또 더하지 않음 (이중 집계 방지)
+      for (const t of txs) if (t.status === 'approved' && t.member_id && t.origin !== 'ledger') cardByMember[t.member_id] = (cardByMember[t.member_id] ?? 0) + t.amount
       return json({
         common: suggestCommon(txs, month, mapping),
         members: members

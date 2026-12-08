@@ -8,6 +8,14 @@ export type TxStatus = 'approved' | 'cancelled'
 export type CategorySource = 'rule' | 'manual'
 
 /** 엑셀 1행을 정규화한 결과 (저장 전) */
+/** 양식 CSV 등에서 행마다 지정된 추가 값 */
+export interface RowExtra {
+  category?: string
+  method?: string
+  member?: string
+  memo?: string
+}
+
 export interface ParsedTx {
   tx_key: string
   card_last4: string
@@ -26,6 +34,7 @@ export interface ParsedTx {
   points_used: number
   settle_date: string | null // YYYY-MM-DD
   region: string // 국내 / 해외
+  extra?: RowExtra
 }
 
 /** 저장되는 거래 레코드 (DB import 단위) */
@@ -40,6 +49,28 @@ export interface Transaction extends ParsedTx {
   updated_at: string
   /** 사용한 구성원 (없으면 공동) */
   member_id: string | null
+  /** 결제수단 (payment_sources.id) */
+  source_id: string | null
+  method: PayMethod
+  origin: TxOrigin
+  /** 개인 가계부에서 올라온 거래면 그 기록 id */
+  ledger_entry_id: string | null
+}
+
+export type PayMethod = 'card' | 'cash' | 'transfer'
+export type TxOrigin = 'import' | 'manual' | 'csv' | 'ledger'
+export type SourceKind = 'card' | 'bank' | 'cash' | 'other'
+
+/** 결제수단: 카드·은행 계좌·현금 */
+export interface PaymentSource {
+  id: string
+  kind: SourceKind
+  institution: string // 기관 코드 (samsung_card, kb_bank, cash …)
+  name: string
+  last4: string | null
+  member_id: string | null
+  active: boolean
+  sort: number
 }
 
 export interface Category {
@@ -97,6 +128,10 @@ export interface ImportReport {
     actual_count: number
   }
   changes: ImportChange[]
+  profile_id?: string
+  profile_name?: string
+  format?: string
+  source_ids?: string[]
 }
 
 export interface Store {
@@ -104,6 +139,7 @@ export interface Store {
   categories: Category[]
   rules: MerchantRule[]
   imports: ImportReport[]
+  sources?: PaymentSource[]
 }
 
 /** 가족 구성원 (화면·API 공개용 — 번호 해시 제외) */
@@ -133,6 +169,9 @@ export interface LedgerEntry {
   memo: string
   created_at: string
   updated_at: string
+  /** 가족 거래내역에도 포함 (기본 true) */
+  share_to_family: boolean
+  source_id: string | null
 }
 
 export type SettlementSection = 'income' | 'loan' | 'saving' | 'common' | 'member' | 'other' | 'balance'

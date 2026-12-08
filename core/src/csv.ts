@@ -30,6 +30,10 @@ export const TX_COLUMNS: (keyof Transaction)[] = [
   'created_at',
   'updated_at',
   'member_id',
+  'source_id',
+  'method',
+  'origin',
+  'ledger_entry_id',
 ]
 
 export function csvCell(v: unknown): string {

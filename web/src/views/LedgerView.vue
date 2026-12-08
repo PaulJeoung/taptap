@@ -8,6 +8,7 @@ import InputText from 'primevue/inputtext'
 import Button from 'primevue/button'
 import Dialog from 'primevue/dialog'
 import Message from 'primevue/message'
+import Checkbox from 'primevue/checkbox'
 import { useToast } from 'primevue/usetoast'
 import { useConfirm } from 'primevue/useconfirm'
 import type { LedgerEntry } from '@core/types'
@@ -102,14 +103,15 @@ const groups = computed(() => {
 })
 
 // 입력
-const form = reactive({ date: data.today, amount: null as number | null, category_id: 'food', memo: '' })
+const form = reactive({ date: data.today, amount: null as number | null, category_id: 'food', memo: '', share_to_family: true, source_id: 'src_cash' })
+const ledgerSources = computed(() => data.sources.filter((s) => s.active))
 const saving = ref(false)
 async function add() {
   if (!member.value) return
   if (!form.amount || form.amount <= 0) return void toast.add({ severity: 'warn', summary: '금액을 입력해 주세요', life: 2000 })
   saving.value = true
   try {
-    await api.addLedger(member.value.id, { date: form.date, amount: form.amount, category_id: form.category_id, memo: form.memo.trim() })
+    await api.addLedger(member.value.id, { date: form.date, amount: form.amount, category_id: form.category_id, memo: form.memo.trim(), share_to_family: form.share_to_family, source_id: form.source_id })
     form.amount = null
     form.memo = ''
     await loadLedger()
@@ -123,10 +125,10 @@ async function add() {
 
 // 수정·삭제
 const editing = ref<LedgerEntry | null>(null)
-const edit = reactive({ date: '', amount: 0, category_id: '', memo: '' })
+const edit = reactive({ date: '', amount: 0, category_id: '', memo: '', share_to_family: true, source_id: 'src_cash' })
 function openEdit(e: LedgerEntry) {
   editing.value = e
-  Object.assign(edit, { date: e.date, amount: e.amount, category_id: e.category_id, memo: e.memo })
+  Object.assign(edit, { date: e.date, amount: e.amount, category_id: e.category_id, memo: e.memo, share_to_family: e.share_to_family ?? true, source_id: e.source_id ?? 'src_cash' })
 }
 async function saveEdit() {
   if (!member.value || !editing.value) return
@@ -223,6 +225,8 @@ const maxCat = computed(() => Math.max(1, ...report.value.categories.map((c) => 
         <InputNumber v-model="form.amount" placeholder="금액" :min="1" locale="ko-KR" suffix="원" input-class="amt" :input-props="{ inputmode: 'numeric' }" />
         <Select v-model="form.category_id" :options="data.sortedCategories" option-label="name" option-value="id" class="cat" />
         <InputText v-model="form.memo" placeholder="메모 (예: 점심)" maxlength="200" class="memo" />
+        <Select v-model="form.source_id" :options="ledgerSources" option-label="name" option-value="id" class="cat" aria-label="결제수단" />
+        <label class="row small share" title="끄면 개인 가계부에만 남아요"><Checkbox v-model="form.share_to_family" binary /> 가족 거래내역에 포함</label>
         <Button type="submit" label="기록" icon="pi pi-plus" :loading="saving" />
       </form>
 
@@ -268,7 +272,11 @@ const maxCat = computed(() => Math.max(1, ...report.value.categories.map((c) => 
         <InputNumber v-model="edit.amount" :min="1" locale="ko-KR" suffix="원" fluid />
         <Select v-model="edit.category_id" :options="data.sortedCategories" option-label="name" option-value="id" />
         <InputText v-model="edit.memo" maxlength="200" placeholder="메모" />
-        <Message severity="secondary" size="small" :closable="false">본인 가계부에만 보이는 기록이에요.</Message>
+        <Select v-model="edit.source_id" :options="ledgerSources" option-label="name" option-value="id" aria-label="결제수단" />
+        <label class="row small"><Checkbox v-model="edit.share_to_family" binary /> 가족 거래내역에 포함</label>
+        <Message severity="secondary" size="small" :closable="false">
+          {{ edit.share_to_family ? '가족 거래내역에도 날짜·금액·분류·메모가 보여요.' : '본인 가계부에만 보이는 기록이에요.' }}
+        </Message>
       </div>
       <template #footer>
         <Button label="삭제" severity="danger" text @click="remove" />

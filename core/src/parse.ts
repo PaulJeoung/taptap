@@ -12,7 +12,26 @@ function excelSerialToYmd(serial: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`
 }
 
-export function parseDate(v: unknown): string | null {
+export type DateOrder = 'ymd' | 'mdy' | 'dmy'
+
+/** 날짜 칸에 시각이 같이 있는 경우 (예: 2026-11-30 17:18:46) 시각 부분 */
+export function timeFromDateCell(v: unknown): string | null {
+  if (v instanceof Date && !Number.isNaN(v.getTime()) && (v.getHours() || v.getMinutes() || v.getSeconds())) return parseTime(v)
+  if (typeof v === 'number' && v % 1 !== 0) return parseTime(v % 1)
+  const m = str(v).match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$/)
+  return m ? `${pad(Number(m[1]))}:${m[2]}:${m[3] ?? '00'}` : null
+}
+
+export function parseDate(v: unknown, order: DateOrder = 'ymd'): string | null {
+  if (order !== 'ymd' && typeof v === 'string') {
+    const m = v.trim().match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/)
+    if (m) {
+      const [a, b, y] = [Number(m[1]), Number(m[2]), Number(m[3])]
+      const [mo, d] = order === 'mdy' ? [a, b] : [b, a]
+      if (mo < 1 || mo > 12 || d < 1 || d > 31) return null
+      return `${y}-${pad(mo)}-${pad(d)}`
+    }
+  }
   if (v instanceof Date && !Number.isNaN(v.getTime())) {
     return `${v.getFullYear()}-${pad(v.getMonth() + 1)}-${pad(v.getDate())}`
   }
@@ -76,7 +95,13 @@ export interface ParseResult {
   read: number
 }
 
-export function parseTxSheet(tx: TxSheet): ParseResult {
+export interface ParseOptions {
+  dateOrder?: DateOrder
+  /** column: 취소여부 칸 / negative: 음수 금액 = 환불 / none: 취소 표시 없음 */
+  cancel?: 'column' | 'negative' | 'none'
+}
+
+export function parseTxSheet(tx: TxSheet, opts: ParseOptions = {}): ParseResult {
   const { sheet, headerRow, columns: c, region } = tx
   const out: ParseResult = { rows: [], errors: [], read: 0 }
   const get = (row: unknown[], i: number | undefined) => (i === undefined ? undefined : row[i])
@@ -90,7 +115,7 @@ export function parseTxSheet(tx: TxSheet): ParseResult {
     if (row.some((v) => /^(합계|소계|총계)/.test(str(v)))) continue
     out.read++
 
-    const date = parseDate(dateRaw)
+    const date = parseDate(dateRaw, opts.dateOrder)
     const amount = parseAmount(get(row, c.amount))
     const line = `${sheet.name} ${r + 1}행`
     if (!date) {
@@ -105,8 +130,13 @@ export function parseTxSheet(tx: TxSheet): ParseResult {
       out.errors.push(`${line}: 가맹점명 없음`)
       continue
     }
-    const time = parseTime(get(row, c.time))
-    const cancelRaw = str(get(row, c.cancel))
+    const time = c.time !== undefined ? parseTime(get(row, c.time)) : timeFromDateCell(dateRaw) ?? '00:00:00'
+    const cancelRaw = opts.cancel === 'none' || opts.cancel === 'negative' ? '' : str(get(row, c.cancel))
+    const extra: NonNullable<ParsedTx['extra']> = {}
+    for (const f of ['category', 'method', 'member', 'memo'] as const) {
+      const v = str(get(row, c[f]))
+      if (v) extra[f] = v
+    }
     const months = parseAmount(get(row, c.installment_months)) ?? 0
     out.rows.push({
       card_last4: cardLast4(get(row, c.card_no)),
@@ -125,6 +155,7 @@ export function parseTxSheet(tx: TxSheet): ParseResult {
       points_used: parseAmount(get(row, c.points)) ?? 0,
       settle_date: parseSettleDate(get(row, c.settle_date)),
       region,
+      ...(Object.keys(extra).length ? { extra } : {}),
     })
   }
   return out

@@ -63,6 +63,10 @@ export function tx(p: Partial<Transaction> & Pick<Transaction, 'approved_date' |
     created_at: '',
     updated_at: '',
     member_id: null,
+    source_id: null,
+    method: 'card',
+    origin: 'import',
+    ledger_entry_id: null,
     ...p,
   }
 }

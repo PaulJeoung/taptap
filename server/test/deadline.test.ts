@@ -52,13 +52,16 @@ describe('시간 제한·DB 왕복 최소화', () => {
     await expect(withDeadline(new Promise((r) => setTimeout(r, 200)), 30)).rejects.toThrow()
   })
 
-  it('[DL-02] 가져오기는 저장소를 2번만 호출 (조회 1 + 저장 1, 전체 조회 없음)', async () => {
+  it('[DL-02] 가져오기는 전체 조회 없이 필요한 것만 조회, 저장 1번 (DB 호출 5회 이하)', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'tt-'))
     const { repo, calls } = spyRepo(dir)
     const res = await handler(repo)(importReq([xlsxFile([row('2026.11.01', '10:00:00', 'A', 1000, '1')], 'a.xlsx')]))
     expect(res.status).toBe(200)
     expect((await res.json())[0]).toMatchObject({ added: 1 })
-    expect(calls).toEqual(['loadForImport', 'commitImport'])
+    // 전체 거래 조회(load) 없이: 프로필·결제수단·기존 거래·구성원 조회 → 저장 1번
+    expect(calls).not.toContain('load')
+    expect(calls.filter((x) => x === 'commitImport')).toHaveLength(1)
+    expect(calls.length).toBeLessThanOrEqual(5)
     rmSync(dir, { recursive: true, force: true })
   })
 

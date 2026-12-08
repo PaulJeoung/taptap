@@ -220,12 +220,12 @@ describe('데이터 기능 (권한 통과 후)', () => {
   it('[SV-03] 엑셀 아님·거래 시트 없음은 파일별 오류', async () => {
     const fd = new FormData()
     fd.append('files', new File(['hello'], 'memo.txt'))
-    expect((await t.call('POST', '/api/import', fd)).data[0].error).toMatch(/엑셀/)
+    expect((await t.call('POST', '/api/import', fd)).data[0].error).toMatch(/형식을 알 수 없는/) // .txt 는 이제 CSV 로 읽음 → 형식 미인식
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['그냥', '표']]), 'Sheet1')
     const fd2 = new FormData()
     fd2.append('files', new File([XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer], 'empty.xlsx'))
-    expect((await t.call('POST', '/api/import', fd2)).data[0].error).toMatch(/거래내역 시트/)
+    expect((await t.call('POST', '/api/import', fd2)).data[0].error).toMatch(/형식을 알 수 없는/)
   })
 
   it('[SV-04] 업종 변경: 입장만 하면 1건만, 관리 모드는 가맹점 전체 + 규칙 생성', async () => {

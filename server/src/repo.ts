@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, Settlement, Store, Transaction } from '../../core/src/types'
+import type { Category, ImportReport, LedgerEntry, MemberRow, MerchantRule, PaymentSource, Settlement, Store, Transaction } from '../../core/src/types'
+import { cardSourceId, DEFAULT_SOURCES } from '../../core/src/institutions'
 import { DEFAULT_MEMBERS } from '../../core/src/family'
 import { DEFAULT_CATEGORIES, defaultRules } from '../../core/src/categorize'
 import { transactionsToCsv } from '../../core/src/csv'
@@ -35,6 +36,8 @@ export interface ImportContext {
 export interface ImportCommit {
   report: ImportReport
   upserts: Transaction[]
+  /** 새로 만들 결제수단 (카드 끝4자리별 자동 생성) */
+  sources?: PaymentSource[]
   raw?: { hash: string; fileName: string; content: Uint8Array }
 }
 
@@ -70,6 +73,23 @@ export interface Repo {
   // 설정
   getSetting<T>(key: string): Promise<T | null>
   setSetting(key: string, value: unknown): Promise<void>
+  // 결제수단
+  loadSources(): Promise<PaymentSource[]>
+  saveSources(rows: PaymentSource[]): Promise<void>
+  /** 직접 추가·개인 가계부 연동 거래 삭제 */
+  deleteTransactions(ids: string[]): Promise<void>
+}
+
+/** 예전 데이터 보정: 결제수단·결제방식·출처 기본값 (파일 저장소용, Postgres 는 SQL 로 이전) */
+export function withTxDefaults(t: Transaction): Transaction {
+  return {
+    ...t,
+    member_id: t.member_id ?? null,
+    source_id: t.source_id ?? (/^\d{4}$/.test(t.card_last4 ?? '') ? cardSourceId('samsung_card', t.card_last4) : null),
+    method: t.method ?? 'card',
+    origin: t.origin ?? 'import',
+    ledger_entry_id: t.ledger_entry_id ?? null,
+  }
 }
 
 /** 거래 필터 (파일 저장소·테스트용) */
@@ -116,6 +136,7 @@ const FILES = {
   ledger: 'ledger_entries.json',
   settlements: 'settlements.json',
   settings: 'settings.json',
+  sources: 'payment_sources.json',
 } as const
 
 async function readJson<T>(file: string, fallback: T): Promise<T> {
@@ -153,8 +174,8 @@ export class FileRepo implements Repo {
       readJson<ImportReport[]>(this.p(FILES.imports), []),
     ])
     // 예전 파일에는 member_id 가 없을 수 있음
-    const transactions = filterTx(all, range).map((t) => ({ ...t, member_id: t.member_id ?? null }))
-    return { transactions, categories, rules, imports }
+    const transactions = filterTx(all, range).map(withTxDefaults)
+    return { transactions, categories, rules, imports, sources: await this.loadSources() }
   }
 
   async loadTransactions(f: TxFilter): Promise<Transaction[]> {
@@ -204,7 +225,7 @@ export class FileRepo implements Repo {
   }
 
   async listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]> {
-    const all = await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])
+    const all = (await readJson<LedgerEntry[]>(this.p(FILES.ledger), [])).map((e) => ({ ...e, share_to_family: e.share_to_family ?? true, source_id: e.source_id ?? 'src_cash' }))
     return all
       .filter((e) => e.member_id === memberId && (!range.from || e.date >= range.from) && (!range.to || e.date <= range.to))
       .sort((a, b) => (a.date === b.date ? b.created_at.localeCompare(a.created_at) : b.date.localeCompare(a.date)))
@@ -274,6 +295,38 @@ export class FileRepo implements Repo {
     })
   }
 
+  async loadSources(): Promise<PaymentSource[]> {
+    const saved = await readJson<PaymentSource[]>(this.p(FILES.sources), [])
+    const byId = new Map([...DEFAULT_SOURCES, ...saved].map((x) => [x.id, x]))
+    // 예전 삼성카드 거래의 카드 끝4자리별 결제수단 자동 생성
+    const txs = await readJson<Transaction[]>(this.p(FILES.transactions), [])
+    for (const t of txs) {
+      if (t.source_id || !/^\d{4}$/.test(t.card_last4 ?? '')) continue
+      const id = cardSourceId('samsung_card', t.card_last4)
+      if (!byId.has(id)) byId.set(id, { id, kind: 'card', institution: 'samsung_card', name: `삼성카드 ${t.card_last4}`, last4: t.card_last4, member_id: null, active: true, sort: 10 })
+    }
+    return [...byId.values()].sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name))
+  }
+
+  saveSources(rows: PaymentSource[]): Promise<void> {
+    return this.write(async () => {
+      const cur = await readJson<PaymentSource[]>(this.p(FILES.sources), [])
+      const byId = new Map(cur.map((x) => [x.id, x]))
+      for (const r of rows) byId.set(r.id, r)
+      await this.putJson(FILES.sources, [...byId.values()])
+    })
+  }
+
+  deleteTransactions(ids: string[]): Promise<void> {
+    const drop = new Set(ids)
+    return this.write(async () => {
+      const all = await readJson<Transaction[]>(this.p(FILES.transactions), [])
+      const next = all.filter((t) => !drop.has(t.id))
+      await this.putJson(FILES.transactions, next)
+      await writeAtomic(this.p(FILES.transactionsCsv), transactionsToCsv(next.map(withTxDefaults)))
+    })
+  }
+
   commit(c: Commit): Promise<void> {
     const run = this.queue.then(async () => {
       const s = applyCommit(await this.load({}), c)
@@ -298,6 +351,7 @@ export class FileRepo implements Repo {
   }
 
   async commitImport(c: ImportCommit): Promise<void> {
+    if (c.sources?.length) await this.saveSources(c.sources)
     await this.commit({ upsertTransactions: c.upserts, importReport: c.report })
     if (c.raw) {
       const dir = this.p('raw')

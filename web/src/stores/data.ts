@@ -1,12 +1,30 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
-import type { Category, ImportReport, MerchantRule, Transaction } from '@core/types'
+import { computed, ref, watch } from 'vue'
+import type { Category, ImportReport, MerchantRule, PaymentSource, Transaction } from '@core/types'
+import { applySourceFilter, institutionName } from '@core/institutions'
 import { isActive } from '@core/aggregate'
 import { addDays, todayLocal } from '@core/dateUtil'
 import { api, type ImportResult, type PublicMember, type TxPatch } from '@/api'
 
 export const useData = defineStore('data', () => {
-  const transactions = ref<Transaction[]>([])
+  /** 불러온 전체 거래 (필터 전) */
+  const allTransactions = ref<Transaction[]>([])
+  const sources = ref<PaymentSource[]>([])
+  /** 공통 필터: 기관(카드사·은행) · 결제수단. 비어 있으면 전체 */
+  const saved = JSON.parse(localStorage.getItem('tt_filter') ?? '{}') as { institutions?: string[]; sources?: string[] }
+  const filter = ref<{ institutions: string[]; sources: string[] }>({ institutions: saved.institutions ?? [], sources: saved.sources ?? [] })
+  watch(filter, (f) => localStorage.setItem('tt_filter', JSON.stringify(f)), { deep: true })
+  const sourceMap = computed(() => new Map(sources.value.map((x) => [x.id, x])))
+  const source = (id: string | null | undefined) => (id ? sourceMap.value.get(id) ?? null : null)
+  const filterActive = computed(() => filter.value.institutions.length > 0 || filter.value.sources.length > 0)
+  /** 화면에서 쓰는 거래 (공통 필터 적용) */
+  const transactions = computed(() => applySourceFilter(allTransactions.value, sources.value, filter.value))
+  /** 기관 목록 (등록된 결제수단 기준) */
+  const institutions = computed(() => {
+    const m = new Map<string, string>()
+    for (const x of sources.value) m.set(x.institution, institutionName(x.institution))
+    return [...m.entries()].map(([code, name]) => ({ code, name }))
+  })
   const categories = ref<Category[]>([])
   const rules = ref<MerchantRule[]>([])
   const imports = ref<ImportReport[]>([])
@@ -31,7 +49,8 @@ export const useData = defineStore('data', () => {
     try {
       const [s, m] = await Promise.all([api.state(from.value), api.members()])
       members.value = m
-      transactions.value = s.transactions
+      allTransactions.value = s.transactions
+      sources.value = s.sources ?? []
       categories.value = s.categories
       rules.value = s.rules
       imports.value = s.imports
@@ -46,7 +65,8 @@ export const useData = defineStore('data', () => {
 
   /** 로그아웃 시 화면에 남은 카드 내역 제거 */
   function reset() {
-    transactions.value = []
+    allTransactions.value = []
+    sources.value = []
     categories.value = []
     rules.value = []
     imports.value = []
@@ -65,8 +85,8 @@ export const useData = defineStore('data', () => {
     extending.value = true
     try {
       const older = await api.transactions(date, addDays(from.value, -1))
-      const ids = new Set(transactions.value.map((t) => t.id))
-      transactions.value = [...transactions.value, ...older.filter((t) => !ids.has(t.id))].sort((a, b) => (a.approved_at < b.approved_at ? 1 : -1))
+      const ids = new Set(allTransactions.value.map((t) => t.id))
+      allTransactions.value = [...allTransactions.value, ...older.filter((t) => !ids.has(t.id))].sort((a, b) => (a.approved_at < b.approved_at ? 1 : -1))
       from.value = date
     } catch (e) {
       error.value = (e as Error).message
@@ -81,12 +101,17 @@ export const useData = defineStore('data', () => {
   const activeMembers = computed(() => members.value.filter((m) => m.active))
   const member = (id: string | null | undefined) => members.value.find((m) => m.id === id) ?? null
 
-  async function importFiles(files: File[], onProgress?: (done: number, total: number, name: string) => void) {
+  async function importFiles(
+    files: File[],
+    onProgress?: (done: number, total: number, name: string) => void,
+    options?: (f: File, i: number) => { profileId?: string | null; sourceId?: string | null },
+  ) {
     const results: ImportResult[] = []
     for (let i = 0; i < files.length; i++) {
       onProgress?.(i, files.length, files[i].name)
       try {
-        results.push(...(await api.importFiles([files[i]])))
+        const o = options?.(files[i], i) ?? {}
+        results.push(await api.importFile(files[i], o.profileId, o.sourceId))
       } catch (e) {
         results.push({ file_name: files[i].name, error: (e as Error).message })
       }
@@ -113,6 +138,7 @@ export const useData = defineStore('data', () => {
 
   return {
     transactions, categories, rules, imports, loaded, loading, error, today,
+    allTransactions, sources, source, filter, filterActive, institutions,
     from, members, activeMembers, member, extending, ensureFrom, loadMembers,
     active, sortedCategories, cat, load, reset, importFiles, updateTx, saveCategories, saveRules,
   }

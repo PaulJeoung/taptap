@@ -11,6 +11,7 @@ export const MENU = [
   { path: '/rules', name: '분류 규칙', icon: 'pi pi-tags', mobileTab: false, admin: true },
   { path: '/import', name: '가져오기', icon: 'pi pi-upload', mobileTab: false, admin: true },
   { path: '/members', name: '구성원 관리', icon: 'pi pi-users', mobileTab: false, admin: true },
+  { path: '/sources', name: '결제수단', icon: 'pi pi-credit-card', mobileTab: false, admin: true },
 ]
 
 export const router = createRouter({
@@ -21,6 +22,7 @@ export const router = createRouter({
     { path: '/ledger', component: () => import('./views/LedgerView.vue') },
     { path: '/settlement', component: () => import('./views/SettlementView.vue') },
     { path: '/members', component: () => import('./views/MembersView.vue') },
+    { path: '/sources', component: () => import('./views/SourcesView.vue') },
     { path: '/calendar', component: () => import('./views/CalendarView.vue') },
     { path: '/analysis', component: () => import('./views/AnalysisView.vue') },
     { path: '/budget', component: () => import('./views/BudgetView.vue') },

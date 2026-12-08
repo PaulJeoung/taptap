@@ -6,9 +6,11 @@ import Checkbox from 'primevue/checkbox'
 import Textarea from 'primevue/textarea'
 import InputText from 'primevue/inputtext'
 import Button from 'primevue/button'
+import Message from 'primevue/message'
 import { useToast } from 'primevue/usetoast'
 import type { Transaction } from '@core/types'
 import { useData } from '@/stores/data'
+import { api } from '@/api'
 import { useSession } from '@/stores/session'
 import { dayLabel, won } from '@/utils/format'
 
@@ -28,6 +30,22 @@ const applyAll = ref(true)
 const memo = ref('')
 const tags = ref('')
 const saving = ref(false)
+const fromLedger = computed(() => props.tx?.origin === 'ledger')
+const editableManual = computed(() => props.tx?.origin === 'manual' || props.tx?.origin === 'csv')
+const srcName = computed(() => data.source(props.tx?.source_id)?.name ?? '결제수단 없음')
+const ORIGIN: Record<string, string> = { import: '파일 가져오기', manual: '직접 추가', csv: '양식 CSV', ledger: '개인 가계부' }
+
+async function removeTx() {
+  if (!props.tx) return
+  try {
+    await api.deleteTransaction(props.tx.id)
+    await data.load()
+    toast.add({ severity: 'success', summary: '삭제했어요', life: 1500 })
+    emit('close')
+  } catch (e) {
+    toast.add({ severity: 'error', summary: '삭제 실패', detail: (e as Error).message, life: 4000 })
+  }
+}
 
 watch(
   () => props.tx,
@@ -77,11 +95,16 @@ async function save() {
           {{ won(tx.amount) }}
           <span v-if="tx.status === 'cancelled'" class="danger small">(취소)</span>
         </div>
-        <div class="muted small" style="margin-top: 4px">
+        <div v-if="tx.origin === 'import'" class="muted small" style="margin-top: 4px">
           {{ tx.installment_months > 1 ? `${tx.installment_months}개월 할부` : '일시불' }} · 승인번호 {{ tx.approval_no || '-' }} ·
           결제일 {{ tx.settle_date ?? '미정' }} · 카드 *{{ tx.card_last4 }}
         </div>
+        <div class="muted small" style="margin-top: 4px"><i class="pi pi-credit-card" /> {{ srcName }} · {{ ORIGIN[tx.origin] ?? tx.origin }}</div>
       </div>
+      <Message v-if="fromLedger" severity="info" size="small" :closable="false">
+        {{ data.member(tx.member_id)?.name ?? '' }} 님 개인 가계부에서 올라온 거래예요. 수정·삭제는 개인 가계부에서 하거나, 거기서 "가족 거래내역에 포함"을 끄면 여기서 빠져요.
+      </Message>
+      <template v-if="!fromLedger">
       <label class="grid" style="gap: 4px">
         <span class="small muted">업종</span>
         <Select v-model="category" :options="data.sortedCategories" option-label="name" option-value="id" />
@@ -111,10 +134,12 @@ async function save() {
         <span class="small muted">태그 (쉼표로 구분)</span>
         <InputText v-model="tags" placeholder="예: 여행, 경조사" />
       </label>
+      </template>
     </div>
     <template #footer>
+      <Button v-if="editableManual" label="삭제" severity="danger" text @click="removeTx" />
       <Button label="닫기" severity="secondary" text @click="emit('close')" />
-      <Button label="저장" icon="pi pi-check" :loading="saving" @click="save" />
+      <Button v-if="!fromLedger" label="저장" icon="pi pi-check" :loading="saving" @click="save" />
     </template>
   </Dialog>
 </template>
