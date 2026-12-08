@@ -78,6 +78,8 @@ export interface Repo {
   saveSources(rows: PaymentSource[]): Promise<void>
   /** 직접 추가·개인 가계부 연동 거래 삭제 */
   deleteTransactions(ids: string[]): Promise<void>
+  /** (DB 저장소만) 지금 연결을 닫고 새로 엶. 시간 초과·끊긴 연결 뒤에 호출 */
+  reset?(): void
 }
 
 /** 예전 데이터 보정: 결제수단·결제방식·출처 기본값 (파일 저장소용, Postgres 는 SQL 로 이전) */

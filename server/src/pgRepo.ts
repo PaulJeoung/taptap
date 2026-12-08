@@ -9,15 +9,29 @@ type Sql = ReturnType<typeof postgres>
 
 /** DB 지연·잠금 대기·연결 시간 초과 오류인지 (사용자에게 '잠시 후 다시' 안내용) */
 export function isDbTimeout(e: unknown): boolean {
-  const code = (e as { code?: string })?.code
-  return ['57014', '55P03', '25P03', '53300', 'CONNECT_TIMEOUT', 'ETIMEDOUT', 'ECONNRESET'].includes(code ?? '')
+  const code = (e as { code?: string })?.code ?? ''
+  if (code === 'XX000') return isPoolFull(e)
+  return [
+    '57014', '55P03', '25P03', '53300', 'CONNECT_TIMEOUT', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE',
+    // 끊긴 연결을 쓰려 한 경우 (함수가 잠들었다 깨어난 뒤 등)
+    'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECTION_ENDED',
+  ].includes(code)
+}
+
+/** Supavisor 는 '연결 한도 초과'와 '계정 없음'을 같은 XX000 으로 돌려줘서 문구로 구분 */
+function isPoolFull(e: unknown): boolean {
+  return /max ?client|connections|pool|timeout|checkout/i.test(String((e as { message?: string })?.message ?? ''))
 }
 
 /** 접속 정보 오류·인증 실패 등 DB 연결 자체가 안 되는 경우 */
 export function isDbUnreachable(e: unknown): boolean {
   const code = (e as { code?: string })?.code ?? ''
-  return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', '28P01', '28000', '3D000', 'XX000'].includes(code)
+  if (code === 'XX000') return !isPoolFull(e)
+  return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', '28P01', '28000', '3D000'].includes(code)
 }
+
+/** 이 시간보다 오래 쉰 연결은 끊겼을 수 있어 새로 엶 (Netlify 함수는 쉬는 동안 멈춰 있어 연결 상태를 알 수 없음) */
+export const IDLE_RESET_MS = 10_000
 
 const TX_SELECT = `
   id, tx_key, card_last4, member_type, approved_at, approved_date::text as approved_date, approved_time,
@@ -85,9 +99,14 @@ function toStore(s: { transactions: Transaction[]; categories: Category[]; rules
  */
 export class PgRepo implements Repo {
   private sql: Sql
+  private lastUsed = 0
 
-  constructor(url: string) {
-    this.sql = postgres(url, {
+  constructor(private readonly url: string) {
+    this.sql = this.connect()
+  }
+
+  private connect(): Sql {
+    return postgres(this.url, {
       prepare: false, // 트랜잭션 풀러는 prepared statement 미지원
       max: 1, // 함수 인스턴스당 연결 1개 (풀러 연결 고갈 방지)
       idle_timeout: 10,
@@ -98,17 +117,36 @@ export class PgRepo implements Repo {
     })
   }
 
+  /** 오래 쉰 연결은 버리고 새로 열어서 사용 */
+  private get db(): Sql {
+    const now = Date.now()
+    if (this.lastUsed && now - this.lastUsed > IDLE_RESET_MS) this.reset()
+    this.lastUsed = now
+    return this.sql
+  }
+
+  /**
+   * 지금 연결을 즉시 닫고 새 연결로 교체.
+   * 시간 초과로 응답을 포기한 연결을 그대로 두면 풀러·DB 쪽 작업이 몇 분씩 자리를 붙잡을 수 있음
+   */
+  reset(): void {
+    const old = this.sql
+    this.sql = this.connect()
+    this.lastUsed = 0
+    old.end({ timeout: 0 }).catch(() => {})
+  }
+
   /**
    * jsonb 파라미터는 반드시 sql.json 으로 전달.
    * 문자열(JSON.stringify)로 넘기면 postgres.js 가 jsonb 타입에 맞춰 한 번 더 JSON 으로 감싸
    * 배열이 문자열 하나로 바뀜 → "cannot call jsonb_to_recordset on a non-array"
    */
   private json(v: unknown) {
-    return this.sql.json(v as postgres.JSONValue)
+    return this.db.json(v as postgres.JSONValue)
   }
 
   async load(range: DateRange = {}): Promise<Store> {
-    const [{ s }] = await this.sql.unsafe(`
+    const [{ s }] = await this.db.unsafe(`
       select json_build_object(
         'transactions', coalesce((select json_agg(t order by t.approved_at desc) from (select ${TX_SELECT} from taptap.transactions
                           where ($1::date is null or approved_date >= $1::date) and ($2::date is null or approved_date <= $2::date)) t), '[]'::json),
@@ -123,7 +161,7 @@ export class PgRepo implements Repo {
   }
 
   async loadTransactions(f: TxFilter): Promise<Transaction[]> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `select coalesce(json_agg(t order by t.approved_at desc), '[]'::json) as s from (
          select ${TX_SELECT} from taptap.transactions
          where ($1::date is null or approved_date >= $1::date) and ($2::date is null or approved_date <= $2::date)
@@ -136,14 +174,14 @@ export class PgRepo implements Repo {
   }
 
   async loadCategories(): Promise<Category[]> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `select coalesce(json_agg(c order by c.sort), '[]'::json) as s from (select id, name, color, icon, budget, sort from taptap.categories) c`,
     )
     return (s as Category[]).length ? (s as Category[]) : DEFAULT_CATEGORIES
   }
 
   async loadRules(): Promise<MerchantRule[]> {
-    const [{ s, n }] = await this.sql.unsafe(
+    const [{ s, n }] = await this.db.unsafe(
       `select coalesce((select json_agg(r) from (select id, pattern, match, category_id, priority, source from taptap.merchant_rules) r), '[]'::json) as s,
               (select count(*)::int from taptap.categories) as n`,
     )
@@ -151,7 +189,7 @@ export class PgRepo implements Repo {
   }
 
   async usedCategoryIds(): Promise<string[]> {
-    const rows = await this.sql`
+    const rows = await this.db`
       select category_id from taptap.transactions union select category_id from taptap.merchant_rules
       union select category_id from taptap.ledger_entries`
     return rows.map((r) => r.category_id as string)
@@ -159,7 +197,7 @@ export class PgRepo implements Repo {
 
   // ── 구성원 ──
   async loadMembers(): Promise<MemberRow[]> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `with seed as (
          insert into taptap.members (id, name, role, color, sort, active, must_change)
          select id, name, role, color, sort, active, must_change
@@ -176,7 +214,7 @@ export class PgRepo implements Repo {
   }
 
   async saveMembers(rows: MemberRow[]): Promise<void> {
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `insert into taptap.members (id, name, role, color, sort, active, pin_hash, pin_set_at, must_change)
        select * from jsonb_to_recordset($1::jsonb) as x(id text, name text, role text, color text, sort integer, active boolean, pin_hash text, pin_set_at timestamptz, must_change boolean)
        on conflict (id) do update set name = excluded.name, role = excluded.role, color = excluded.color, sort = excluded.sort,
@@ -187,7 +225,7 @@ export class PgRepo implements Repo {
 
   // ── 개인 가계부 ──
   async listLedger(memberId: string, range: DateRange): Promise<LedgerEntry[]> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `select coalesce(json_agg(e order by e.date desc, e.created_at desc), '[]'::json) as s from (
          select id, member_id, date::text as date, amount, category_id, memo, share_to_family, coalesce(source_id, 'src_cash') as source_id,
            to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at,
@@ -200,7 +238,7 @@ export class PgRepo implements Repo {
   }
 
   async saveLedger(e: LedgerEntry): Promise<void> {
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `insert into taptap.ledger_entries (id, member_id, date, amount, category_id, memo, created_at, updated_at, share_to_family, source_id)
        select * from jsonb_to_record($1::jsonb) as x(id text, member_id text, date date, amount integer, category_id text, memo text, created_at timestamptz, updated_at timestamptz, share_to_family boolean, source_id text)
        on conflict (id) do update set date = excluded.date, amount = excluded.amount, category_id = excluded.category_id,
@@ -211,12 +249,12 @@ export class PgRepo implements Repo {
   }
 
   async deleteLedger(memberId: string, id: string): Promise<boolean> {
-    const rows = await this.sql`delete from taptap.ledger_entries where id = ${id} and member_id = ${memberId} returning id`
+    const rows = await this.db`delete from taptap.ledger_entries where id = ${id} and member_id = ${memberId} returning id`
     return rows.length > 0
   }
 
   async ledgerTotals(range: DateRange): Promise<Record<string, number>> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `select coalesce(json_object_agg(member_id, total), '{}'::json) as s from (
          select member_id, sum(amount) as total from taptap.ledger_entries
          where ($1::date is null or date >= $1::date) and ($2::date is null or date <= $2::date) group by member_id) t`,
@@ -236,7 +274,7 @@ export class PgRepo implements Repo {
   }
 
   async listSettlements(limit: number): Promise<Settlement[]> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       this.settlementQuery('where st.month in (select month from taptap.settlements order by month desc limit $1::int)'),
       [limit],
     )
@@ -244,13 +282,13 @@ export class PgRepo implements Repo {
   }
 
   async getSettlement(month: string): Promise<Settlement | null> {
-    const [{ s }] = await this.sql.unsafe(this.settlementQuery('where st.month = $1::text'), [month])
+    const [{ s }] = await this.db.unsafe(this.settlementQuery('where st.month = $1::text'), [month])
     return (s as Settlement[])[0] ?? null
   }
 
   async saveSettlement(st: Settlement): Promise<void> {
     // 한 문장으로 원자적 교체: 정산 행 upsert → 기존 항목 삭제 → 새 항목 삽입
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `with up as (
          insert into taptap.settlements (month, memo, updated_at) values ($1::text, $2::text, $3::timestamptz)
          on conflict (month) do update set memo = excluded.memo, updated_at = excluded.updated_at
@@ -264,17 +302,17 @@ export class PgRepo implements Repo {
   }
 
   async deleteSettlement(month: string): Promise<void> {
-    await this.sql`delete from taptap.settlements where month = ${month}`
+    await this.db`delete from taptap.settlements where month = ${month}`
   }
 
   // ── 설정 ──
   async getSetting<T>(key: string): Promise<T | null> {
-    const rows = await this.sql`select value from taptap.settings where key = ${key}`
+    const rows = await this.db`select value from taptap.settings where key = ${key}`
     return (rows[0]?.value as T) ?? null
   }
 
   async setSetting(key: string, value: unknown): Promise<void> {
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `insert into taptap.settings (key, value, updated_at) values ($1::text, $2::jsonb, now())
        on conflict (key) do update set value = excluded.value, updated_at = now()`,
       [key, this.json(value)],
@@ -282,7 +320,7 @@ export class PgRepo implements Repo {
   }
 
   async loadForImport(txKeys: string[], fileHash: string): Promise<ImportContext> {
-    const [{ s }] = await this.sql.unsafe(
+    const [{ s }] = await this.db.unsafe(
       `select json_build_object(
         'transactions', coalesce((select json_agg(t) from (select ${TX_SELECT} from taptap.transactions
                           where tx_key in (select jsonb_array_elements_text($1::jsonb))) t), '[]'::json),
@@ -297,7 +335,7 @@ export class PgRepo implements Repo {
 
   async commitImport(c: ImportCommit): Promise<void> {
     // 단일 SQL 문 = 자동으로 원자적 처리 (중간 실패 시 전부 취소)
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `with ${SEED_CTES('$1', '$2')},
         imp as (
           insert into taptap.imports (${IMPORT_COLS}, report)
@@ -333,7 +371,7 @@ export class PgRepo implements Repo {
   }
 
   async commit(c: Commit): Promise<void> {
-    await this.sql.begin(async (tx) => {
+    await this.db.begin(async (tx) => {
       // 업종 → 규칙 → 거래 순서 (외래키)
       if (c.categories) {
         const json = this.json(c.categories)
@@ -377,12 +415,12 @@ export class PgRepo implements Repo {
 
   // ── 결제수단 ──
   async loadSources(): Promise<PaymentSource[]> {
-    const [{ s }] = await this.sql.unsafe(`select coalesce(json_agg(x order by x.sort, x.name), '[]'::json) as s from (select ${SOURCE_COLS} from taptap.payment_sources) x`)
+    const [{ s }] = await this.db.unsafe(`select coalesce(json_agg(x order by x.sort, x.name), '[]'::json) as s from (select ${SOURCE_COLS} from taptap.payment_sources) x`)
     return withDefaultSources(s as PaymentSource[])
   }
 
   async saveSources(rows: PaymentSource[]): Promise<void> {
-    await this.sql.unsafe(
+    await this.db.unsafe(
       `insert into taptap.payment_sources (${SOURCE_COLS})
        select * from jsonb_to_recordset($1::jsonb) as x(${SOURCE_RECORD})
        on conflict (id) do update set kind = excluded.kind, institution = excluded.institution, name = excluded.name,
@@ -393,18 +431,18 @@ export class PgRepo implements Repo {
 
   async deleteTransactions(ids: string[]): Promise<void> {
     if (!ids.length) return
-    await this.sql.unsafe(`delete from taptap.transactions where id in (select jsonb_array_elements_text($1::jsonb))`, [this.json(ids)])
+    await this.db.unsafe(`delete from taptap.transactions where id in (select jsonb_array_elements_text($1::jsonb))`, [this.json(ids)])
   }
 
   async failures(kind: AttemptKind, ip: string, sinceIso: string) {
-    const [r] = await this.sql`
+    const [r] = await this.db`
       select count(*) filter (where ip = ${ip})::int as ip, count(*)::int as total
       from taptap.login_attempts where kind = ${kind} and not ok and at >= ${sinceIso}`
     return { ip: r.ip as number, total: r.total as number }
   }
 
   async recordAttempt(kind: AttemptKind, ip: string, ok: boolean) {
-    await this.sql`
+    await this.db`
       with ins as (insert into taptap.login_attempts (ip, kind, ok) values (${ip}, ${kind}, ${ok}) returning 1)
       delete from taptap.login_attempts where at < now() - interval '2 days'`
   }

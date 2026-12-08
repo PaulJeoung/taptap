@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -6,7 +6,7 @@ import * as XLSX from 'xlsx'
 import { createHandler, withDeadline } from '../src/handler'
 import { signToken } from '../src/auth'
 import { FileRepo, type Repo } from '../src/repo'
-import { isDbTimeout } from '../src/pgRepo'
+import { isDbTimeout, isDbUnreachable, IDLE_RESET_MS, PgRepo } from '../src/pgRepo'
 import { HEADER, row } from '../../core/test/helpers'
 
 const SECRET = 'y'.repeat(40)
@@ -138,5 +138,74 @@ describe('설정·연결 오류 안내', () => {
     expect(isDbUnreachable({ code: 'ECONNREFUSED' })).toBe(true)
     expect(isDbUnreachable({ code: '28P01' })).toBe(true) // 비밀번호 불일치
     expect(isDbUnreachable({ code: '57014' })).toBe(false)
+  })
+})
+
+describe('끊긴 연결 복구', () => {
+  /** 첫 호출만 응답 없이 멈추는 저장소 (잠들었다 깬 함수의 끊긴 연결 흉내) */
+  function staleOnce(dir: string, method: keyof Repo) {
+    const real = new FileRepo(dir)
+    const calls: string[] = []
+    let resets = 0
+    let stuck = true
+    const repo = new Proxy(real, {
+      get(t, k: string) {
+        if (k === 'reset') return () => { resets++; stuck = false }
+        const v = (t as unknown as Record<string, unknown>)[k]
+        if (typeof v !== 'function') return v
+        return (...a: unknown[]) => {
+          calls.push(k)
+          if (k === method && stuck) return new Promise(() => {})
+          return (v as (...x: unknown[]) => Promise<unknown>).apply(t, a)
+        }
+      },
+    }) as Repo
+    return { repo, calls, resets: () => resets }
+  }
+
+  it('[RC-01] 조회가 응답 없이 멈추면 연결을 새로 열어 한 번 더 시도 → 정상 응답', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tt-'))
+    const { repo, calls, resets } = staleOnce(dir, 'load')
+    const res = await handler(repo)(new Request('https://t.test/api/state', { headers: { cookie: cookie() } }))
+    expect(res.status).toBe(200)
+    expect(calls.filter((x) => x === 'load')).toHaveLength(2)
+    expect(resets()).toBe(1)
+    rmSync(dir, { recursive: true, force: true })
+  }, 15000)
+
+  it('[RC-02] 저장은 재시도하지 않음(이중 저장 방지), 연결은 닫고 503 안내', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'tt-'))
+    const { repo, calls, resets } = staleOnce(dir, 'commitImport')
+    const res = await handler(repo)(importReq([xlsxFile([row('2026.11.01', '10:00:00', 'A', 1, '1')], 'a.xlsx')]))
+    expect((await res.json())[0].error).toMatch(/DB 응답이 늦어/)
+    expect(calls.filter((x) => x === 'commitImport')).toHaveLength(1)
+    expect(resets()).toBe(1)
+    rmSync(dir, { recursive: true, force: true })
+  }, 15000)
+
+  it('[RC-03] 오래 쉰 연결은 쓰기 전에 새로 엶, 바로 이어진 호출은 같은 연결', () => {
+    vi.useFakeTimers()
+    try {
+      const pg = new PgRepo('postgres://u:p@127.0.0.1:1/db') // 쿼리 전에는 접속하지 않음
+      const db = () => (pg as unknown as { db: unknown }).db
+      const first = db()
+      vi.advanceTimersByTime(1000)
+      expect(db()).toBe(first)
+      vi.advanceTimersByTime(IDLE_RESET_MS + 1)
+      const second = db()
+      expect(second).not.toBe(first)
+      pg.reset()
+      expect(db()).not.toBe(second)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('[RC-04] 오류 판별: 끊긴 연결·풀러 한도 초과는 "늦음", 계정 없음은 "연결 불가"', () => {
+    expect(isDbTimeout({ code: 'CONNECTION_CLOSED' })).toBe(true)
+    expect(isDbTimeout({ code: 'XX000', message: 'Max client connections reached' })).toBe(true)
+    expect(isDbUnreachable({ code: 'XX000', message: 'Max client connections reached' })).toBe(false)
+    expect(isDbUnreachable({ code: 'XX000', message: 'Tenant or user not found' })).toBe(true)
+    expect(isDbTimeout({ code: 'XX000', message: 'Tenant or user not found' })).toBe(false)
   })
 })

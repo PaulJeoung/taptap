@@ -59,6 +59,6 @@ describe('Postgres 파라미터 전달', () => {
   it('[DB-06] jsonb 파라미터를 문자열(JSON.stringify)로 넘기지 않음 — 이중 JSON 으로 "non-array" 오류가 났던 회귀 방지', () => {
     const src = readFileSync('server/src/pgRepo.ts', 'utf8')
     expect(src).not.toMatch(/JSON\.stringify\(/)
-    expect(src).toMatch(/this\.sql\.json\(/)
+    expect(src).toMatch(/this\.db\.json\(/)
   })
 })

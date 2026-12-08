@@ -26,14 +26,43 @@ export interface Deps {
 export { DB_DEADLINE_MS, withDeadline } from './slow'
 import { DB_DEADLINE_MS, isSlow, withDeadline } from './slow'
 
-/** 요청 1건의 DB 호출 전체가 마감 시간 안에 끝나도록 감싼 저장소 */
+/** 다시 해도 결과가 같은 조회용 호출 (끊긴 연결이면 새 연결로 한 번 더 시도) */
+const RETRYABLE_READS = new Set([
+  'load', 'loadTransactions', 'loadCategories', 'loadRules', 'usedCategoryIds', 'loadForImport', 'failures',
+  'loadMembers', 'listLedger', 'ledgerTotals', 'listSettlements', 'getSettlement', 'getSetting', 'loadSources',
+])
+/** 조회 1차 시도 한도. 이 안에 답이 없으면 연결이 끊긴 것으로 보고 새 연결로 재시도 */
+export const FIRST_TRY_MS = 4500
+const MIN_RETRY_MS = 2000
+
+/**
+ * 요청 1건의 DB 호출 전체가 마감 시간 안에 끝나도록 감싼 저장소.
+ * - 시간 초과·연결 오류가 나면 그 연결을 즉시 닫음(repo.reset) → DB 쪽 작업이 자리를 붙잡지 않게
+ * - 조회는 새 연결로 한 번 재시도, 저장은 이중 저장 위험이 있어 재시도하지 않음
+ */
 function deadlineRepo(repo: Repo, budgetMs = DB_DEADLINE_MS): Repo {
   const end = Date.now() + budgetMs
+  const left = () => Math.max(1, end - Date.now())
+  const dropConnection = (e: unknown) => {
+    if (isSlow(e)) repo.reset?.()
+    throw e
+  }
   return new Proxy(repo, {
     get(target, key) {
       const v = (target as unknown as Record<PropertyKey, unknown>)[key]
-      if (typeof v !== 'function') return v
-      return (...args: unknown[]) => withDeadline((v as (...a: unknown[]) => Promise<unknown>).apply(target, args), Math.max(1, end - Date.now()))
+      if (typeof v !== 'function' || key === 'reset') return v
+      const fn = v as (...a: unknown[]) => Promise<unknown>
+      return (...args: unknown[]) => {
+        const call = () => fn.apply(target, args)
+        if (!RETRYABLE_READS.has(String(key))) return withDeadline(call(), left()).catch(dropConnection)
+        return withDeadline(call(), Math.min(FIRST_TRY_MS, left())).catch((e) => {
+          if (!isSlow(e)) throw e
+          repo.reset?.()
+          if (end - Date.now() < MIN_RETRY_MS) throw e
+          console.warn(`DB 재시도: ${String(key)} (${(e as { code?: string })?.code ?? (e as Error)?.message})`)
+          return withDeadline(call(), left()).catch(dropConnection)
+        })
+      }
     },
   })
 }
@@ -335,7 +364,7 @@ export function createHandler(deps: Deps) {
       return await route(req, deadlineRepo(deps.repo))
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.message, ...(e.extra ?? {}) }, e.status)
-      console.error(e)
+      console.error('API 오류', (e as { code?: string })?.code ?? '', e)
       if (isSlow(e)) return json({ error: 'DB 응답이 늦습니다. 잠시 후 다시 시도해 주세요.' }, 503)
       if (isDbUnreachable(e)) return json({ error: 'DB에 연결하지 못했습니다. 서버 설정(DATABASE_URL)을 확인해 주세요.' }, 503)
       return json({ error: '서버 오류가 발생했습니다.' }, 500)
