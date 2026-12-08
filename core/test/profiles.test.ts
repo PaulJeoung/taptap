@@ -98,6 +98,27 @@ describe('파일 판별', () => {
     expect(r.sheets[0].rows[1]).toContain('테스트')
   })
 
+  it('[FR-04] 명세서형 HTML(닫는 태그 공백·한글 날짜·띄어 쓴 소계·0원 행)', () => {
+    const tr = (...c: string[]) => `<tr>${c.map((v) => `<td>${v}</td   >`).join('')}</tr>`
+    const html = '<html><body><table>' +
+      '<tr><th colspan="4">2026년 12월 이용대금명세서</th></tr>' +
+      '<tr><th>이용일</th><th>이용카드</th><th>이용가맹점</th><th>이용금액</th></tr>' +
+      tr('2026년 10월 28일', '본인 테스트카드', '가상주유소', '30,000') +
+      tr('2026년 10월 28일', '본인 테스트카드', '유류세환급 안내', '0') +
+      tr('2026년 11월 06일', '본인 테스트카드', '가상마트', '12,500') +
+      tr('-', '', '일 시 불 소계 2 건', '0') +
+      tr('-', '', '총 합계 2 건', '42,500') +
+      '</table></body></html>'
+    const r = readAnyFile(new TextEncoder().encode(html), 'card.xls')
+    expect(r.sheets[0].rows[2]).toEqual(['2026년 10월 28일', '본인 테스트카드', '가상주유소', 30000])
+    const p = prepareWithProfile(r.sheets, GENERIC_CARD_PROFILE)
+    expect(p.errors).toEqual([])
+    expect(p.parsed.map((t) => [t.approved_date, t.merchant_raw, t.amount])).toEqual([
+      ['2026-10-28', '가상주유소', 30000],
+      ['2026-11-06', '가상마트', 12500],
+    ])
+  })
+
   it('[FR-03] xlsx 는 내용으로 판별', () => {
     const wb = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['a']]), 'S')

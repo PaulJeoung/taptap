@@ -33,7 +33,8 @@ export function readAnyFile(buf: Uint8Array, fileName: string): { sheets: Sheet[
   const format = isZip(buf) ? 'xlsx' : isOle(buf) ? 'xls' : /<html|<table|<!doctype/.test(head) ? 'html-xls' : 'unknown'
   if (format === 'html-xls') {
     // HTML 표 엑셀: 문자셋이 EUC-KR 인 경우가 많아 직접 디코딩해서 넘김
-    const { text } = decodeText(buf)
+    // 카드사 명세서 중 '</td   >' 처럼 닫는 태그 안에 공백이 있는 파일이 있어, 그대로 두면 칸이 합쳐짐
+    const text = decodeText(buf).text.replace(/<\/([a-z][a-z0-9]*)\s+>/gi, '</$1>')
     return { sheets: readWorkbook(new TextEncoder().encode(text)), format }
   }
   return { sheets: readWorkbook(buf), format }

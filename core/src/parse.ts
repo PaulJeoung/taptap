@@ -113,6 +113,10 @@ export function parseTxSheet(tx: TxSheet, opts: ParseOptions = {}): ParseResult 
     // 빈 행, 또는 '합계/소계/총계' 행은 거래가 아님
     if (!str(dateRaw) && !merchantRaw) continue
     if (row.some((v) => /^(합계|소계|총계)/.test(str(v)))) continue
+    // 명세서형 요약 행: '일 시 불 소계 6 건', '총 합계' 처럼 날짜 칸이 '-' 이고 글자 사이 공백이 있음
+    if (!parseDate(dateRaw, opts.dateOrder) && row.some((v) => /합계|소계|총계/.test(str(v).replace(/\s/g, '')))) continue
+    // 금액 0 행(예: 청구할인·환급 안내 줄)은 거래가 아님
+    if (parseAmount(get(row, c.amount)) === 0) continue
     out.read++
 
     const date = parseDate(dateRaw, opts.dateOrder)
